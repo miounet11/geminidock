@@ -1086,10 +1086,22 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
     return res.returncode, data
 
 
-def create_task_dir(project_dir: Path) -> tuple[str, Path]:
-    """原子创建 .gemini-task/<task_id> 目录，避免同秒并发触发 FileExistsError。"""
+def create_task_dir(
+    project_dir: Path,
+    mount_dir: str = "",
+    task_root_opt: str = "",
+) -> tuple[str, Path]:
+    """原子创建任务交接目录（默认 <project_dir>/.gemini-task/<task_id>；task_root=mount 时放在 <mount_dir>/.geminidock-tasks/<task_id>）。"""
     base = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    task_root = project_dir / ".gemini-task"
+    mode = (task_root_opt or os.environ.get("GEMINI_APP_RUN_TASK_ROOT", "") or "project").strip()
+    proj_canon = os.path.realpath(str(project_dir))
+    mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
+    if mode == "mount" and mount_canon and mount_canon != proj_canon and is_path_under(proj_canon, mount_canon):
+        task_root = Path(mount_canon) / ".geminidock-tasks"
+    elif mode not in ("", "project", "mount"):
+        task_root = Path(mode).expanduser().resolve()
+    else:
+        task_root = project_dir / ".gemini-task"
     task_root.mkdir(parents=True, exist_ok=True)
     candidate = base
     idx = 1
@@ -1103,77 +1115,79 @@ def create_task_dir(project_dir: Path) -> tuple[str, Path]:
             idx += 1
 
 
-def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
-    """根据实际挂载根目录生成给 Gemini 的开场词。
-
-    - 若挂载根目录就是 project_dir，保持原有短格式开头，并补充挂载路径与分批落盘指令；
-    - 若挂载的是已预连父目录（如 ~/work 或 ~/Projects），用相对路径精确指向子目录的 .gemini-task，
-      同时明确限定工作目录，避免误改父目录内其他项目。
-    """
+def _task_rel_paths(
+    project_dir: Path,
+    mount_dir: str,
+    task_id: str,
+    task_dir: Path | None = None,
+) -> tuple[str, str, str, str, str]:
+    """返回 (proj_canon, mount_canon, rel_proj, rel_task, task_abs)。"""
     proj_canon = os.path.realpath(str(project_dir))
     mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
-    if mount_canon == proj_canon:
+    tdir = task_dir if task_dir is not None else (project_dir / ".gemini-task" / task_id)
+    task_canon = os.path.realpath(str(tdir))
+    if mount_canon == proj_canon and task_canon == os.path.realpath(str(project_dir / ".gemini-task" / task_id)):
+        return proj_canon, mount_canon, ".", f".gemini-task/{task_id}", task_canon
+    rel_proj = os.path.relpath(proj_canon, mount_canon) if mount_canon != proj_canon else "."
+    rel_task = os.path.relpath(task_canon, mount_canon)
+    return proj_canon, mount_canon, rel_proj, rel_task, task_canon
+
+
+def build_prompt(project_dir: Path, mount_dir: str, task_id: str, task_dir: Path | None = None) -> str:
+    """根据实际挂载根目录生成给 Gemini 的开场词。"""
+    proj_canon, mount_canon, rel_proj, rel_task, task_abs = _task_rel_paths(project_dir, mount_dir, task_id, task_dir)
+    if mount_canon == proj_canon and rel_task == f".gemini-task/{task_id}":
         return (
             f"读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"分批写同目录 result.md，每做完一项追加，全部做完最后一行写 DONE；"
             f"回合要结束前先写当前进度（未全部完成不要写 DONE）。"
             f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
         )
-    rel_dir = os.path.relpath(proj_canon, mount_canon)
-    rel_task = f"{rel_dir}/.gemini-task/{task_id}"
     return (
-        f"项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
-        f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，"
+        f"项目工作目录是 {rel_proj}（绝对路径 {proj_canon}），项目源码仅在该目录内读写；"
+        f"本次任务交接文件位于 {task_abs} （相对挂载根目录 {rel_task} ）。"
+        f"读 {task_abs}/brief.md 照做，分批写 {task_abs}/result.md，"
         f"每做完一项追加，全部做完最后一行写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
         f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
     )
 
 
-def build_continue_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
+def build_continue_prompt(project_dir: Path, mount_dir: str, task_id: str, task_dir: Path | None = None) -> str:
     """生成同会话续跑提示词。"""
-    proj_canon = os.path.realpath(str(project_dir))
-    mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
-    if mount_canon == proj_canon:
+    proj_canon, mount_canon, _rel_proj, rel_task, task_abs = _task_rel_paths(project_dir, mount_dir, task_id, task_dir)
+    if mount_canon == proj_canon and rel_task == f".gemini-task/{task_id}":
         return (
             f"继续按 .gemini-task/{task_id}/brief.md 做完剩下的项，"
             f"接着往 result.md 追加，全部做完最后一行写 DONE。"
         )
-    rel_dir = os.path.relpath(proj_canon, mount_canon)
-    rel_task = f"{rel_dir}/.gemini-task/{task_id}"
     return (
-        f"继续按 {rel_task}/brief.md 做完剩下的项，"
-        f"接着往 {rel_task}/result.md 追加，全部做完最后一行写 DONE。"
+        f"继续按 {task_abs}/brief.md （相对 {rel_task}/brief.md ）做完剩下的项，"
+        f"接着往 {task_abs}/result.md 追加，全部做完最后一行写 DONE。"
     )
 
 
-def build_followup_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
+def build_followup_prompt(project_dir: Path, mount_dir: str, task_id: str, task_dir: Path | None = None) -> str:
     """生成同一对话追问的提示词（保留本对话上下文，结果写入新任务目录的 result.md）。"""
-    proj_canon = os.path.realpath(str(project_dir))
-    mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
-    if mount_canon == proj_canon:
+    proj_canon, mount_canon, rel_proj, rel_task, task_abs = _task_rel_paths(project_dir, mount_dir, task_id, task_dir)
+    if mount_canon == proj_canon and rel_task == f".gemini-task/{task_id}":
         return (
             f"【追问】沿用本对话上下文，读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"把本次追问的结果分批写进新的 .gemini-task/{task_id}/result.md，"
             f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
         )
-    rel_dir = os.path.relpath(proj_canon, mount_canon)
-    rel_task = f"{rel_dir}/.gemini-task/{task_id}"
     return (
-        f"【追问】沿用本对话上下文，项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
-        f"读 {rel_task}/brief.md 照做，把本次追问的结果分批写进新的 {rel_task}/result.md，"
+        f"【追问】沿用本对话上下文，项目工作目录是 {rel_proj}（绝对路径 {proj_canon}），项目源码仅在该目录内读写；"
+        f"本次任务交接文件位于 {task_abs} （相对挂载根目录 {rel_task} ）。"
+        f"读 {task_abs}/brief.md 照做，把本次追问的结果分批写进新的 {task_abs}/result.md，"
         f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
     )
 
 
-def build_steer_prompt(project_dir: Path, mount_dir: str, task_id: str, steer_msg: str) -> str:
+def build_steer_prompt(project_dir: Path, mount_dir: str, task_id: str, steer_msg: str, task_dir: Path | None = None) -> str:
     """生成中途打断改派的提示词。"""
-    proj_canon = os.path.realpath(str(project_dir))
-    mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
-    result_abs = f"{proj_canon}/.gemini-task/{task_id}/result.md"
-    if mount_canon == proj_canon:
-        rel_result = f".gemini-task/{task_id}/result.md"
-    else:
-        rel_result = f"{os.path.relpath(proj_canon, mount_canon)}/.gemini-task/{task_id}/result.md"
+    _proj_canon, _mount_canon, _rel_proj, rel_task, task_abs = _task_rel_paths(project_dir, mount_dir, task_id, task_dir)
+    rel_result = f"{rel_task}/result.md"
+    result_abs = f"{task_abs}/result.md"
     return (
         f"停下手上的,改做:\n{steer_msg}\n\n"
         f"请按新指令继续执行，把最终结果写进 {rel_result}（绝对路径 {result_abs}），全部做完最后一行单独写 DONE。"
@@ -1318,11 +1332,10 @@ def strip_trailing_done(result_path: Path) -> None:
         pass
 
 
-def build_quality_followup_prompt(project_dir: Path, mount_dir: str, task_id: str, issues: list[str], round_idx: int) -> str:
+def build_quality_followup_prompt(project_dir: Path, mount_dir: str, task_id: str, issues: list[str], round_idx: int, task_dir: Path | None = None) -> str:
     """生成交回自检不合格时的同会话追问词。"""
-    proj_canon = os.path.realpath(str(project_dir))
-    mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
-    rel_result = f".gemini-task/{task_id}/result.md" if mount_canon == proj_canon else f"{os.path.relpath(proj_canon, mount_canon)}/.gemini-task/{task_id}/result.md"
+    _proj_canon, _mount_canon, _rel_proj, rel_task, _ = _task_rel_paths(project_dir, mount_dir, task_id, task_dir)
+    rel_result = f"{rel_task}/result.md"
     bullet_issues = "；".join(issues)
     return (
         f"【交回自检未过·第 {round_idx}/{MAX_QUALITY_FOLLOWUPS} 轮追问】"
@@ -1511,15 +1524,35 @@ def _latest_task_unfinished_conv_ids() -> set[str]:
     }
 
 
-def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], list[str]]:
+def is_path_under(target: str, root: str) -> bool:
+    """判断 target 是否等于或在 root 目录之下（拒绝系统根目录级挂载）。"""
+    if not target or not root:
+        return False
+    tc = os.path.realpath(target)
+    rc = os.path.realpath(root)
+    if rc in ("/", "/Users", "/Volumes", "/tmp", "/private/tmp"):
+        return False
+    if tc == rc:
+        return True
+    prefix = rc if rc.endswith("/") else (rc + "/")
+    return tc.startswith(prefix)
+
+
+def pool_candidates_for_mount(
+    pool: dict,
+    mount_dir: str,
+    allow_reserved_fallback: bool = False,
+) -> tuple[list[str], list[str]]:
     """返回 (preferred_idle_conv_ids, excluded_conv_ids)。
     - preferred: 属于 mount_dir、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
+    - allow_reserved_fallback=True 时：若无未保留空闲会话，允许按 last_used_ts 升序软抢占已保留的空闲会话。
     - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir 的会话。
     """
     mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
     unfinished_convs = _latest_task_unfinished_conv_ids()
     now = time.time()
     preferred = []
+    reserved_idle = []
     excluded = []
     convs = pool.get("conversations", {})
     for cid, entry in convs.items():
@@ -1531,24 +1564,59 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], li
         if status == "busy" and pid_alive(bpid):
             excluded.append(cid)
             continue
+        last_done = entry.get("last_done")
+        last_outcome = str(entry.get("last_outcome") or "")
+        if last_done is False or (last_outcome and last_outcome != "done") or (last_done is None and cid in unfinished_convs):
+            excluded.append(cid)
+            continue
         try:
             reserved_until = float(entry.get("reserved_until") or 0.0)
         except (ValueError, TypeError):
             reserved_until = 0.0
         if reserved_until > now:
-            excluded.append(cid)
-            continue
-        last_done = entry.get("last_done")
-        last_outcome = str(entry.get("last_outcome") or "")
-        if last_done is False or (last_outcome and last_outcome != "done") or (last_done is None and cid in unfinished_convs):
-            excluded.append(cid)
+            if allow_reserved_fallback and mount_canon and emount == mount_canon:
+                reserved_idle.append((float(entry.get("last_used_ts") or 0.0), int(entry.get("turns") or 0), cid))
+            else:
+                excluded.append(cid)
             continue
         if mount_canon and emount == mount_canon:
             preferred.append((int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid))
         elif emount and mount_canon and emount != mount_canon:
             excluded.append(cid)
     preferred.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [x[2] for x in preferred], sorted(set(excluded))
+    if preferred or not allow_reserved_fallback:
+        for _, _, rcid in reserved_idle:
+            excluded.append(rcid)
+        return [x[2] for x in preferred], sorted(set(excluded))
+    reserved_idle.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [x[2] for x in reserved_idle], sorted(set(excluded))
+
+
+def find_ancestor_pool_candidates(
+    pool: dict,
+    project_dir: str,
+    exact_mount: str,
+    connected_folders: list[str],
+    allow_reserved_fallback: bool = False,
+) -> tuple[str, list[str], list[str]]:
+    """当目标目录（或其精确挂载）无空闲槽位时，按最深优先查找已连接的祖先目录暖槽。
+    返回 (ancestor_mount, preferred_convs, excluded_convs)；未找到时 ancestor_mount 为 ""。
+    """
+    proj_canon = os.path.realpath(project_dir) if project_dir else ""
+    exact_canon = os.path.realpath(exact_mount) if exact_mount else ""
+    ancestors = []
+    for raw in connected_folders or []:
+        rc = os.path.realpath(raw)
+        if rc == exact_canon:
+            continue
+        if is_path_under(proj_canon, rc):
+            ancestors.append(rc)
+    ancestors.sort(key=len, reverse=True)
+    for anc in ancestors:
+        pref, excl = pool_candidates_for_mount(pool, anc, allow_reserved_fallback=allow_reserved_fallback)
+        if pref:
+            return anc, pref, excl
+    return "", [], []
 
 
 def filter_preferred_convs_live(
@@ -1604,6 +1672,7 @@ def release_pool_lease(
     owner_pid: int,
     last_done: bool | None = None,
     last_outcome: str = "",
+    no_reserve: bool = False,
 ):
     if not conv_id:
         return
@@ -1622,7 +1691,9 @@ def release_pool_lease(
                     entry["last_done"] = bool(last_done)
                 if last_outcome:
                     entry["last_outcome"] = last_outcome
-                if last_done is True or last_outcome == "done":
+                if no_reserve:
+                    entry["reserved_until"] = 0.0
+                elif last_done is True or last_outcome == "done":
                     reserve_sec = get_reserve_sec()
                     entry["reserved_until"] = (now + reserve_sec) if reserve_sec > 0 else 0.0
                 save_pool(pool)
@@ -1935,6 +2006,7 @@ def steer_conv_locked(conv_id: str, mount_dir: str, prompt: str) -> tuple[bool, 
             "--conv-id", conv_id,
             "--mount-dir", mount_dir,
             "--prompt", prompt,
+            "--skip-post-wait",
         ])
         if c_code == 0 and c_data.get("ok") and c_data.get("continued"):
             return (True, "ok", c_data)
@@ -1950,6 +2022,7 @@ def continue_conv_locked(conv_id: str, mount_dir: str, prompt: str) -> tuple[int
             "--conv-id", conv_id,
             "--mount-dir", mount_dir,
             "--prompt", prompt,
+            "--skip-post-wait",
         ])
 
 
@@ -2260,9 +2333,28 @@ def cmd_run(args) -> int:
     )
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
+    connected_folders = list(res_mount.get("connected_folders") or [])
+    task_root_opt = (getattr(args, "task_root", None) or "").strip()
+    no_reserve = bool(getattr(args, "no_reserve", False))
+    soft_reserve = (not allow_folder_menu) and (os.environ.get("GEMINI_APP_RUN_SOFT_RESERVE", "1") != "0")
+    if (
+        task_root_opt == "mount"
+        and not (getattr(args, "conv_id", None) or "").strip()
+        and mount_dir
+        and os.path.realpath(mount_dir) == os.path.realpath(str(project_dir))
+    ):
+        pool_snapshot = load_pool()
+        exact_pref, _ = pool_candidates_for_mount(pool_snapshot, mount_dir, allow_reserved_fallback=soft_reserve)
+        if not exact_pref:
+            anc_m, _, _ = find_ancestor_pool_candidates(
+                pool_snapshot, str(project_dir), mount_dir, connected_folders, allow_reserved_fallback=soft_reserve
+            )
+            if anc_m:
+                mount_dir = anc_m
+                mount_mode = "parent"
 
     try:
-        task_id, task_dir = create_task_dir(project_dir)
+        task_id, task_dir = create_task_dir(project_dir, mount_dir, task_root_opt)
         brief_dst = task_dir / "brief.md"
         result_path = task_dir / "result.md"
         shutil.copy2(brief_src, brief_dst)
@@ -2271,7 +2363,7 @@ def cmd_run(args) -> int:
         return 2
 
     target_conv_id = (getattr(args, "conv_id", None) or "").strip()
-    prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
+    prompt = build_followup_prompt(project_dir, mount_dir, task_id, task_dir=task_dir) if target_conv_id else build_prompt(project_dir, mount_dir, task_id, task_dir=task_dir)
     requested_model_tier = detect_brief_model_tier(brief_dst)
     model_probe = probe_model_tier() if (requested_model_tier == "strongest" or os.environ.get("GEMINI_APP_PROBE_MODEL") == "1") else {"model_readable": False, "model_tier": "", "message": "default_tier_no_probe"}
     if requested_model_tier == "strongest" and not model_probe.get("model_readable"):
@@ -2412,11 +2504,19 @@ def cmd_run(args) -> int:
                         resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     else:
                         target_mount = mount_dir or str(project_dir)
+                        pool_mount = str(((pool.get("conversations") or {}).get(target_conv_id) or {}).get("mount_dir") or "").strip()
+                        if pool_mount and is_path_under(str(project_dir), pool_mount):
+                            target_mount = os.path.realpath(pool_mount)
+                            if target_mount != (mount_dir or str(project_dir)):
+                                prompt = build_followup_prompt(project_dir, target_mount, task_id, task_dir=task_dir)
+                                state["mount_dir"] = target_mount
+                                state["prompt"] = prompt
                         c_code, c_resp = run_helper_json([
                             "continue-conv",
                             "--conv-id", target_conv_id,
                             "--mount-dir", target_mount,
                             "--prompt", prompt,
+                            "--skip-post-wait",
                         ], timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch))
                         if c_code == 0 and c_resp.get("ok") and c_resp.get("continued"):
                             code = 0
@@ -2488,6 +2588,22 @@ def cmd_run(args) -> int:
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
                 pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                if not pref_candidates and not force_new_conv:
+                    anc_m, anc_pref, anc_excl = find_ancestor_pool_candidates(
+                        pool, str(project_dir), mount_dir or str(project_dir), connected_folders, allow_reserved_fallback=False
+                    )
+                    if anc_pref:
+                        pref_candidates, excl_candidates = anc_pref, anc_excl
+                if not pref_candidates and soft_reserve and not force_new_conv:
+                    pref_sr, excl_sr = pool_candidates_for_mount(pool, mount_dir or str(project_dir), allow_reserved_fallback=True)
+                    if pref_sr:
+                        pref_candidates, excl_candidates = pref_sr, excl_sr
+                    else:
+                        anc_m2, anc_pref2, anc_excl2 = find_ancestor_pool_candidates(
+                            pool, str(project_dir), mount_dir or str(project_dir), connected_folders, allow_reserved_fallback=True
+                        )
+                        if anc_pref2:
+                            pref_candidates, excl_candidates = anc_pref2, anc_excl2
                 if force_new_conv:
                     pref_candidates = []
                     excl_candidates = sorted(set(excl_candidates) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
@@ -2549,7 +2665,33 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                preferred_convs, excluded_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                effective_mount = mount_dir or str(project_dir)
+                preferred_convs, excluded_convs = pool_candidates_for_mount(pool, effective_mount)
+                if not preferred_convs and not force_new_conv:
+                    anc_m, anc_pref, anc_excl = find_ancestor_pool_candidates(
+                        pool, str(project_dir), effective_mount, connected_folders, allow_reserved_fallback=False
+                    )
+                    if anc_pref:
+                        effective_mount = anc_m
+                        preferred_convs, excluded_convs = anc_pref, anc_excl
+                if not preferred_convs and soft_reserve and not force_new_conv:
+                    pref_sr, excl_sr = pool_candidates_for_mount(pool, effective_mount, allow_reserved_fallback=True)
+                    if pref_sr:
+                        preferred_convs, excluded_convs = pref_sr, excl_sr
+                    else:
+                        anc_m2, anc_pref2, anc_excl2 = find_ancestor_pool_candidates(
+                            pool, str(project_dir), effective_mount, connected_folders, allow_reserved_fallback=True
+                        )
+                        if anc_pref2:
+                            effective_mount = anc_m2
+                            preferred_convs, excluded_convs = anc_pref2, anc_excl2
+
+                if effective_mount != (mount_dir or str(project_dir)):
+                    mount_dir = effective_mount
+                    prompt = build_prompt(project_dir, effective_mount, task_id, task_dir=task_dir)
+                    state["mount_dir"] = effective_mount
+                    state["prompt"] = prompt
+
                 if force_new_conv:
                     preferred_convs = []
                     excluded_convs = sorted(set(excluded_convs) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
@@ -2564,8 +2706,8 @@ def cmd_run(args) -> int:
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                 else:
                     helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
-                    if mount_dir:
-                        helper_args += ["--mount-dir", mount_dir]
+                    if effective_mount:
+                        helper_args += ["--mount-dir", effective_mount]
                     for cid in preferred_convs:
                         helper_args += ["--preferred-conv", cid]
                     for cid in excluded_convs:
@@ -2768,7 +2910,7 @@ def cmd_run(args) -> int:
                             if quality_followup_count < MAX_QUALITY_FOLLOWUPS and active_conv_id:
                                 quality_followup_count += 1
                                 strip_trailing_done(result_path)
-                                q_prompt = build_quality_followup_prompt(project_dir, actual_mount, task_id, q_issues, quality_followup_count)
+                                q_prompt = build_quality_followup_prompt(project_dir, actual_mount, task_id, q_issues, quality_followup_count, task_dir=task_dir)
                                 q_code, q_data = continue_conv_locked(active_conv_id, actual_mount, q_prompt)
                                 state["quality_followups"] = quality_followup_count
                                 state["quality_issues"] = q_issues
@@ -2818,7 +2960,7 @@ def cmd_run(args) -> int:
                     except OSError:
                         pass
                 if steer_msg:
-                    steer_prompt = build_steer_prompt(project_dir, actual_mount, task_id, steer_msg)
+                    steer_prompt = build_steer_prompt(project_dir, actual_mount, task_id, steer_msg, task_dir=task_dir)
                     ok_s, err_s, _ = steer_conv_locked(active_conv_id, actual_mount, steer_prompt)
                     if ok_s:
                         steered_count += 1
@@ -3026,7 +3168,7 @@ def cmd_run(args) -> int:
                         if no_progress_continue_count < MAX_CONTINUE_COUNT and continue_count < max_total_continue_count:
                             state["app_state"] = "stopped_retrying"
                             save_state(state_file, state)
-                            cont_prompt = build_continue_prompt(project_dir, actual_mount, task_id)
+                            cont_prompt = build_continue_prompt(project_dir, actual_mount, task_id, task_dir=task_dir)
                             c_code, c_data = continue_conv_locked(active_conv_id, actual_mount, cont_prompt)
                             if c_data.get("backup_skipped"):
                                 state["backup_skipped"] = True
@@ -3201,7 +3343,30 @@ def cmd_run(args) -> int:
             sleep_for = min(poll_sec, max(0.2, deadline_ts - now))
             time.sleep(sleep_for)
     finally:
-        release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome)
+        release_pool_lease(leased_conv_id, my_pid, last_done=lease_last_done, last_outcome=lease_last_outcome, no_reserve=no_reserve)
+
+
+def cmd_release_slot(args) -> int:
+    cid = (getattr(args, "conv_id", None) or "").strip()
+    if not cid:
+        eprint("错误：release-slot 需要 --conv-id <会话ID>")
+        return 2
+    ensure_state_dirs()
+    released = False
+    with fair_lock("release-slot", LOCK_PRIORITY_HIGH):
+        pool = load_pool()
+        entry = (pool.get("conversations") or {}).get(cid)
+        if isinstance(entry, dict):
+            entry["status"] = "idle"
+            entry["busy_pid"] = 0
+            entry["task_id"] = ""
+            entry["reserved_until"] = 0.0
+            entry["last_done"] = True
+            entry["last_outcome"] = "done"
+            save_pool(pool)
+            released = True
+    print(json.dumps({"ok": released, "conv_id": cid}, ensure_ascii=False))
+    return 0 if released else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3212,13 +3377,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / dismiss-backup-prompt / conv-health / rename-conv / read-model",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "release-slot", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / release-slot / dismiss-backup-prompt / conv-health / rename-conv / read-model",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
-    p.add_argument("--conv-id", help="指定复用或检查的会话 ID（followup 追问或 conv-health / rename-conv 使用）")
+    p.add_argument("--task-root", default="", help="任务交接目录位置：project（默认）| mount（放到父挂载根目录 .geminidock-tasks）| 自定义路径")
+    p.add_argument("--no-reserve", action="store_true", help="任务结束后不进入保留期，立即释放槽位回池")
+    p.add_argument("--conv-id", help="指定复用或检查的会话 ID（followup 追问或 conv-health / rename-conv / release-slot 使用）")
     p.add_argument("--conv-title", help="派发后把侧栏会话改成的标题（≤28 字）")
     p.add_argument("--title", help="配合 rename-conv 子命令使用的目标标题")
     p.add_argument("--app-tag", help="运行目录对应的 4 位短编号（写进任务状态与池记录）")
@@ -3257,6 +3424,8 @@ def main() -> int:
         return cmd_pool_status(args)
     if args.command == "pool-free":
         return cmd_pool_free(args)
+    if args.command == "release-slot":
+        return cmd_release_slot(args)
     if args.command == "dismiss-backup-prompt":
         return cmd_dismiss_backup_prompt(args)
     if args.command == "conv-health":

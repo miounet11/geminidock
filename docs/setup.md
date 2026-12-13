@@ -22,9 +22,12 @@
 ## 2. 安装核心程序
 
 ```bash
-git clone https://github.com/hejingzhouai/geminidock.git
+git clone https://github.com/miounet11/geminidock.git
 cd geminidock
 bash install.sh --add-path
+
+# 若已有老版本，原地升级：
+# git pull --ff-only origin main && bash install.sh --add-path && bash scripts/setup-agent.sh --agent all
 ```
 
 ### 安装脚本参数

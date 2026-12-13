@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal stdio MCP server for gemini-app-run (zero third-party dependencies, Python 3.9+)."""
+"""Concurrent async stdio MCP v2 server for GeminiDock (Python 3.9+, zero third-party deps)."""
 
 from __future__ import annotations
 
@@ -9,9 +9,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from geminidockd import DaemonClient  # noqa: E402
+
 _DEFAULT_BIN = SCRIPT_DIR / "gemini-app-run"
 CLI_BIN = Path(os.environ.get("GEMINI_APP_RUN_BIN") or (str(_DEFAULT_BIN) if _DEFAULT_BIN.exists() else (shutil.which("gemini-app-run") or str(_DEFAULT_BIN))))
 STATE_DIR = Path(os.environ.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state"))
@@ -27,6 +35,15 @@ _STANDARD_PATHS = [
     "/sbin",
 ]
 
+_STDOUT_LOCK = threading.Lock()
+
+
+def _send_json(obj: dict[str, Any]) -> None:
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with _STDOUT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+
 
 def _subprocess_env() -> dict[str, str]:
     env = os.environ.copy()
@@ -37,19 +54,97 @@ def _subprocess_env() -> dict[str, str]:
     env["PATH"] = ":".join(cur)
     return env
 
-SERVER_INFO = {"name": "gemini-app", "version": "1.0.0"}
+
+SERVER_INFO = {"name": "gemini-app", "version": "2.0.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
     {
+        "name": "submit",
+        "description": "异步非阻塞向本机 Gemini App 任务模式派发新任务或追问（约 1~2 秒返回 task_id 与 conv_id），之后可用 wait / status / steer / cancel 控制，适合并行派发且永不触发 60s MCP 超时。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
+                "brief_text": {"type": "string", "description": "任务书正文内容"},
+                "conv_id": {"type": "string", "description": "可选：已有会话 ID（传入则在同一对话追问）", "default": ""},
+                "timeout": {"type": "number", "description": "任务总超时时间（分钟），默认 15", "default": 15},
+                "mode": {"type": "string", "description": "default（可编辑）或 plan（只读规划/审查）", "default": "default"},
+                "clean_repo": {"type": "boolean", "description": "父目录挂载时把交接目录放到父挂载根 .geminidock-tasks 避免污染 Git 仓，默认 true", "default": True},
+                "title": {"type": "string", "description": "可选任务标题", "default": ""},
+            },
+            "required": ["dir", "brief_text"],
+        },
+    },
+    {
+        "name": "wait",
+        "description": "有界等待任务产出（默认最多等 45 秒），返回增量文本 delta、当前状态 status、是否结束 done 以及完成后完整 result。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "submit 返回的任务 ID"},
+                "max_wait_sec": {"type": "number", "description": "单次等待上限（秒，默认 45，建议 <= 50 以避开 60s MCP 超时）", "default": 45},
+                "from_offset": {"type": "number", "description": "上次返回的 next_offset（用于增量拉取），默认 0", "default": 0},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "steer",
+        "description": "向运行中的 Gemini App 任务中途发送改派/纠偏指令。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "正在运行的任务 ID"},
+                "message": {"type": "string", "description": "新的纠偏/改派指令"},
+            },
+            "required": ["task_id", "message"],
+        },
+    },
+    {
+        "name": "cancel",
+        "description": "停止正在运行的 Gemini App 任务并立即释放会话槽位。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_id": {"type": "string", "description": "要停止的任务 ID"},
+            },
+            "required": ["task_id"],
+        },
+    },
+    {
+        "name": "pool_status",
+        "description": "查看 geminidockd 健康状态、Gemini App 已连接目录及复用会话池槽位（idle/busy/reserved）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dir": {"type": "string", "description": "可选：同时解析该目录的挂载匹配情况", "default": ""},
+            },
+        },
+    },
+    {
+        "name": "prepare_pool",
+        "description": "在已连接的父目录下预建后台复用会话槽位。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dir": {"type": "string", "description": "已连接的父目录或项目绝对路径"},
+                "count": {"type": "number", "description": "预建槽位数量，默认 2", "default": 2},
+            },
+            "required": ["dir"],
+        },
+    },
+    {
         "name": "dispatch",
-        "description": "向本机 Gemini App 任务模式派发一件新任务并等待 result.md 完成。",
+        "description": "向本机 Gemini App 任务模式派发一件新任务并等待 result.md 完成（长任务建议改用 submit + wait 避免宿主 60s 超时）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "brief_text": {"type": "string", "description": "任务书正文内容"},
                 "timeout": {"type": "number", "description": "超时时间（分钟），默认 15", "default": 15},
+                "mode": {"type": "string", "description": "default 或 plan（只读）", "default": "default"},
+                "clean_repo": {"type": "boolean", "description": "父目录挂载时避免污染目标 Git 仓，默认 true", "default": True},
             },
             "required": ["dir", "brief_text"],
         },
@@ -64,6 +159,7 @@ TOOLS = [
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "text": {"type": "string", "description": "追问内容"},
                 "timeout": {"type": "number", "description": "超时时间（分钟），默认 15", "default": 15},
+                "clean_repo": {"type": "boolean", "description": "父目录挂载时避免污染目标 Git 仓，默认 true", "default": True},
             },
             "required": ["conv_id", "dir", "text"],
         },
@@ -81,11 +177,22 @@ TOOLS = [
 ]
 
 
+def _use_daemon() -> bool:
+    return os.environ.get("GEMINI_APP_RUN_NO_DAEMON", "0") != "1"
+
+
+def _safe_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
 def _find_conv_id_for_result(result_path: str) -> str:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir():
         return ""
-    for path in sorted(tasks_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in sorted(tasks_dir.glob("*.json"), key=_safe_mtime, reverse=True):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if data.get("result_path") == result_path and data.get("conv_id"):
@@ -95,7 +202,7 @@ def _find_conv_id_for_result(result_path: str) -> str:
     return ""
 
 
-def _run_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: str = "") -> dict:
+def _run_dispatch_cli(project_dir: str, brief_text: str, timeout: float, conv_id: str = "") -> dict[str, Any]:
     with tempfile.NamedTemporaryFile("w", suffix=".md", prefix="mcp-brief-", delete=False, encoding="utf-8") as tf:
         tf.write(brief_text)
         brief_path = tf.name
@@ -103,7 +210,16 @@ def _run_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: st
         cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", brief_path, "--timeout", str(timeout)]
         if conv_id:
             cmd.extend(["--conv-id", conv_id])
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=_subprocess_env())
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                env=_subprocess_env(),
+                timeout=max(60.0, float(timeout) * 60.0 + 30.0),
+            )
+        except subprocess.TimeoutExpired:
+            return {"isError": True, "content": [{"type": "text", "text": "执行超时: gemini-app-run CLI 未在预期时间内返回"}]}
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
             return {"isError": True, "content": [{"type": "text", "text": f"执行失败 (exit {proc.returncode}): {err}"}]}
@@ -112,11 +228,7 @@ def _run_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: st
         if result_path and Path(result_path).is_file():
             result_text = Path(result_path).read_text(encoding="utf-8", errors="replace")
         found_cid = conv_id or (_find_conv_id_for_result(result_path) if result_path else "")
-        payload = {
-            "result_path": result_path,
-            "conv_id": found_cid,
-            "result": result_text,
-        }
+        payload = {"result_path": result_path, "conv_id": found_cid, "result": result_text}
         return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}]}
     finally:
         try:
@@ -125,11 +237,92 @@ def _run_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: st
             pass
 
 
-def _run_status(show_all: bool = False) -> dict:
+def _json_result(payload: dict[str, Any], is_error: bool = False) -> dict[str, Any]:
+    return {
+        "isError": is_error,
+        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, indent=2)}],
+    }
+
+
+def _run_daemon_dispatch(
+    project_dir: str,
+    brief_text: str,
+    timeout: float,
+    conv_id: str = "",
+    mode: str = "default",
+    clean_repo: bool = True,
+    progress_token: Any = None,
+) -> dict[str, Any]:
+    if not _use_daemon():
+        return _run_dispatch_cli(project_dir, brief_text, timeout, conv_id=conv_id)
+    client = DaemonClient(STATE_DIR)
+    sub = client.call(
+        "submit_task",
+        {
+            "dir": project_dir,
+            "brief_text": brief_text,
+            "conv_id": conv_id,
+            "timeout": timeout,
+            "mode": mode,
+            "clean_repo": clean_repo,
+        },
+        timeout_sec=180.0,
+    )
+    if not sub.get("ok"):
+        return _json_result({"ok": False, "error": sub.get("error"), "code": sub.get("code")}, is_error=True)
+
+    task_id = str(sub["task_id"])
+    final_ev: dict[str, Any] = {}
+    step = 0
+
+    def on_ev(ev: dict[str, Any]) -> None:
+        nonlocal final_ev, step
+        etype = ev.get("event")
+        if progress_token is not None and etype in ("delta", "tool_allowed", "progress", "heartbeat"):
+            step += 1
+            _send_json({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": progress_token,
+                    "progress": step,
+                    "message": str(ev.get("text") or ev.get("tool") or ev.get("message") or etype)[:200],
+                },
+            })
+        if etype in ("done", "error", "cancelled"):
+            final_ev = ev
+
+    client.subscribe_task(task_id, on_ev)
+    if final_ev.get("event") == "done":
+        return _json_result({
+            "task_id": task_id,
+            "result_path": sub.get("result_path"),
+            "conv_id": sub.get("conv_id"),
+            "dispatch_sec": sub.get("dispatch_sec"),
+            "elapsed_sec": final_ev.get("elapsed_sec"),
+            "result": final_ev.get("result") or "",
+        })
+    return _json_result(
+        {
+            "ok": False,
+            "task_id": task_id,
+            "conv_id": sub.get("conv_id"),
+            "result_path": sub.get("result_path"),
+            "exit_code": final_ev.get("exit_code"),
+            "error": final_ev.get("error") or "task failed or cancelled",
+        },
+        is_error=True,
+    )
+
+
+def _run_status(show_all: bool = False) -> dict[str, Any]:
     cmd = [str(CLI_BIN), "status"]
     if show_all:
         cmd.append("--all")
-    proc = subprocess.run(cmd, capture_output=True, text=True, env=_subprocess_env())
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=_subprocess_env(), timeout=30.0)
+    except subprocess.TimeoutExpired:
+        return {"isError": True, "content": [{"type": "text", "text": "执行超时: gemini-app-run status 超时 (30s)"}]}
     text = (proc.stdout or proc.stderr or "").strip()
     return {
         "isError": proc.returncode != 0,
@@ -137,16 +330,25 @@ def _run_status(show_all: bool = False) -> dict:
     }
 
 
-def handle_request(req: dict) -> dict | None:
+def handle_request(req: dict[str, Any]) -> None:
+    req_id = req.get("id") if isinstance(req, dict) else None
+    try:
+        _handle_request_inner(req)
+    except Exception as exc:
+        if req_id is not None:
+            _send_json({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": f"Internal error: {exc}"}})
+
+
+def _handle_request_inner(req: dict[str, Any]) -> None:
     method = req.get("method")
     req_id = req.get("id")
     params = req.get("params") or {}
 
     if method == "notifications/initialized" or req_id is None:
-        return None
+        return
 
     if method == "initialize":
-        return {
+        _send_json({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
@@ -154,43 +356,129 @@ def handle_request(req: dict) -> dict | None:
                 "capabilities": {"tools": {}},
                 "serverInfo": SERVER_INFO,
             },
-        }
+        })
+        return
     if method == "ping":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+        _send_json({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        return
     if method == "tools/list":
-        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+        _send_json({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+        return
     if method == "tools/call":
         name = params.get("name")
         args = params.get("arguments") or {}
-        if name == "dispatch":
-            res = _run_dispatch(args["dir"], args["brief_text"], float(args.get("timeout", 15)))
-        elif name == "followup":
-            res = _run_dispatch(args["dir"], args["text"], float(args.get("timeout", 15)), conv_id=args["conv_id"])
-        elif name == "status":
-            res = _run_status(bool(args.get("all", False)))
-        else:
-            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
-        return {"jsonrpc": "2.0", "id": req_id, "result": res}
+        progress_token = (params.get("_meta") or {}).get("progressToken") if isinstance(params.get("_meta"), dict) else None
+        try:
+            client = DaemonClient(STATE_DIR)
+            if name == "submit":
+                res_obj = client.call(
+                    "submit_task",
+                    {
+                        "dir": args["dir"],
+                        "brief_text": args["brief_text"],
+                        "conv_id": str(args.get("conv_id") or ""),
+                        "timeout": float(args.get("timeout", 15)),
+                        "mode": str(args.get("mode", "default")),
+                        "clean_repo": bool(args.get("clean_repo", True)),
+                        "title": str(args.get("title") or ""),
+                    },
+                    timeout_sec=180.0,
+                )
+                res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
+            elif name == "wait":
+                res_obj = client.call(
+                    "wait_task",
+                    {
+                        "task_id": args["task_id"],
+                        "max_wait_sec": float(args.get("max_wait_sec", 45)),
+                        "from_offset": int(args.get("from_offset", 0)),
+                    },
+                    timeout_sec=float(args.get("max_wait_sec", 45)) + 15.0,
+                )
+                res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
+            elif name == "steer":
+                res_obj = client.call(
+                    "steer_task",
+                    {"task_id": args["task_id"], "message": args["message"]},
+                    timeout_sec=30.0,
+                )
+                res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
+            elif name == "cancel":
+                res_obj = client.call("cancel_task", {"task_id": args["task_id"]}, timeout_sec=15.0)
+                res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
+            elif name == "pool_status":
+                health = client.call("health", {}, timeout_sec=15.0)
+                pool = client.call("pool_status", {}, timeout_sec=15.0)
+                out: dict[str, Any] = {"ok": bool(health.get("ok")), "health": health, "pool": pool.get("conversations", {})}
+                if args.get("dir"):
+                    out["resolve_mount"] = client.call("resolve_mount", {"dir": args["dir"]}, timeout_sec=15.0)
+                res = _json_result(out)
+            elif name == "prepare_pool":
+                res_obj = client.call(
+                    "prepare_pool",
+                    {"dir": args["dir"], "count": int(args.get("count", 2))},
+                    timeout_sec=120.0,
+                )
+                res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
+            elif name == "dispatch":
+                res = _run_daemon_dispatch(
+                    args["dir"],
+                    args["brief_text"],
+                    float(args.get("timeout", 15)),
+                    mode=str(args.get("mode", "default")),
+                    clean_repo=bool(args.get("clean_repo", True)),
+                    progress_token=progress_token,
+                )
+            elif name == "followup":
+                res = _run_daemon_dispatch(
+                    args["dir"],
+                    args["text"],
+                    float(args.get("timeout", 15)),
+                    conv_id=args["conv_id"],
+                    clean_repo=bool(args.get("clean_repo", True)),
+                    progress_token=progress_token,
+                )
+            elif name == "status":
+                res = _run_status(bool(args.get("all", False)))
+            else:
+                _send_json({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}})
+                return
+            _send_json({"jsonrpc": "2.0", "id": req_id, "result": res})
+        except Exception as exc:
+            _send_json({"jsonrpc": "2.0", "id": req_id, "result": _json_result({"ok": False, "error": str(exc)}, is_error=True)})
+        return
 
-    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+    _send_json({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
 
 
 def main() -> int:
-    for raw in sys.stdin:
-        line = raw.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError as exc:
-            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
-            continue
-        resp = handle_request(req)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            sys.stdout.flush()
+    pool = ThreadPoolExecutor(max_workers=16)
+    futures = []
+    try:
+        while True:
+            raw = sys.stdin.readline()
+            if not raw:
+                break
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError as exc:
+                _send_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}})
+                continue
+            if not isinstance(req, dict):
+                _send_json({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: expected JSON object"}})
+                continue
+            futures = [f for f in futures if not f.done()]
+            futures.append(pool.submit(handle_request, req))
+        for fut in futures:
+            try:
+                fut.result()
+            except Exception:
+                pass
+    finally:
+        pool.shutdown(wait=True)
     return 0
 
 

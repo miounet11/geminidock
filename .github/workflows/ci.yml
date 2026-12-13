@@ -48,8 +48,23 @@ jobs:
           p = subprocess.run([sys.executable, "mcp_server.py"], input="\n".join(json.dumps(r) for r in reqs) + "\n", text=True, capture_output=True, timeout=15)
           assert p.returncode == 0, p.stderr
           resps = [json.loads(l) for l in p.stdout.strip().splitlines()]
-          assert [t["name"] for t in resps[1]["result"]["tools"]] == ["dispatch", "followup", "status"]
-          print("MCP stdio handshake on stock Python OK")
+          assert [t["name"] for t in resps[1]["result"]["tools"]] == [
+              "submit", "wait", "steer", "cancel", "pool_status", "prepare_pool",
+              "dispatch", "followup", "status",
+          ]
+          print("MCP v2 stdio handshake on stock Python OK")
+          PY
+          /usr/bin/python3 - <<'PY'
+          import json, subprocess, sys
+          reqs = [
+              {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "ci", "version": "1.0"}}},
+          ]
+          p = subprocess.run([sys.executable, "acp_server.py"], input="\n".join(json.dumps(r) for r in reqs) + "\n", text=True, capture_output=True, timeout=15)
+          assert p.returncode == 0, p.stderr
+          resp = json.loads(p.stdout.strip().splitlines()[0])
+          assert resp["result"]["protocolVersion"] == 1
+          assert resp["result"]["agentInfo"]["name"] == "geminidock-acp"
+          print("ACP v1 stdio handshake on stock Python OK")
           PY
 
       - name: Dry-run installer and helper scripts
@@ -60,8 +75,11 @@ jobs:
           bash scripts/setup-agent.sh --agent codex --dry-run
           bash scripts/setup-agent.sh --agent claude --dry-run
           bash scripts/setup-agent.sh --agent cursor --dry-run
+          bash scripts/setup-agent.sh --agent clavue --dry-run
+          bash scripts/setup-agent.sh --agent grok --dry-run
           bash uninstall.sh --dry-run --all
 
       - name: Run unit test suite
         run: |
           python3 -m unittest test_gemini_app_run.py
+          python3 -m unittest test_geminidock_v2_acp_daemon.py

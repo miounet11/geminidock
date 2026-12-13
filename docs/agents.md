@@ -1,8 +1,8 @@
-# 宿主 Agent 接入指南（Antigravity / Codex / Claude Code / Cursor）
+# 宿主 Agent 接入指南（Antigravity / Codex / Claude Code / Cursor / Clavue / Grok Build）
 
 [← 返回中文 README](../README.md) | [English README](../README.en.md)
 
-项目内置了一键幂等接入脚本 [scripts/setup-agent.sh](../scripts/setup-agent.sh)，可自动完成 **零依赖 stdio MCP Server**（`dispatch` / `followup` / `status`）、**`gemini-app` Skill** 与 **规则片段** 的配置。
+项目内置了一键幂等接入脚本 [scripts/setup-agent.sh](../scripts/setup-agent.sh)，可自动完成 **异步并发 MCP v2（9 工具）**、**Clavue 原生 ACP v1 Peer（`geminidock-acp`）**、**`gemini-app` Skill** 与 **规则片段** 的配置。
 
 ---
 
@@ -20,6 +20,8 @@ bash scripts/setup-agent.sh --agent antigravity
 bash scripts/setup-agent.sh --agent codex
 bash scripts/setup-agent.sh --agent claude
 bash scripts/setup-agent.sh --agent cursor
+bash scripts/setup-agent.sh --agent clavue
+bash scripts/setup-agent.sh --agent grok
 ```
 
 所有被修改的配置文件均会提前备份为 `.bak`，重复执行安全幂等，不会产生重复配置块。

@@ -11,8 +11,12 @@ ok()   { PASS=$((PASS+1)); printf "  [OK]   %s\n" "$1"; }
 warn() { WARN=$((WARN+1)); printf "  [WARN] %s\n" "$1"; }
 fail() { FAIL=$((FAIL+1)); printf "  [FAIL] %s\n" "$1"; }
 
+VER_STR="unknown"
+if [[ -f "${INSTALL_DIR}/VERSION" ]]; then
+  VER_STR="$(tr -d ' \t\r\n' < "${INSTALL_DIR}/VERSION" 2>/dev/null || echo 'unknown')"
+fi
 echo "================================================================"
-echo "  GeminiDock 环境检查 (doctor)"
+echo "  GeminiDock 环境检查 (doctor) [v${VER_STR}]"
 echo "================================================================"
 
 echo ""
@@ -210,6 +214,42 @@ PY
     ok "mcp_server.py stdio 握手通过，暴露工具: ${MCP_TEST}"
   else
     fail "mcp_server.py 握手失败: ${MCP_TEST}"
+  fi
+fi
+
+if [[ -f "$HOME/.clavue/acp-peers/gemini-desktop.json" ]]; then
+  ok "Clavue 原生 ACP Peer 已配置 (~/.clavue/acp-peers/gemini-desktop.json)"
+else
+  warn "Clavue 原生 ACP Peer 未配置（运行 bash scripts/setup-agent.sh --agent clavue）"
+fi
+
+if [[ -f "$INSTALL_DIR/acp_server.py" && -f "$INSTALL_DIR/geminidockd.py" ]]; then
+  set +e
+  ACP_TEST="$(python3 - "$INSTALL_DIR/acp_server.py" <<'PY' 2>&1
+import json, subprocess, sys
+reqs = [
+    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"doctor","version":"2.0"}}},
+    {"jsonrpc":"2.0","method":"initialized","params":{}},
+    {"jsonrpc":"2.0","id":2,"method":"_clavue/health","params":{}},
+]
+p = subprocess.run([sys.executable, sys.argv[1]], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True, timeout=15)
+if p.returncode != 0:
+    print(p.stderr.strip()); sys.exit(1)
+resps = [json.loads(l) for l in p.stdout.strip().splitlines() if l.strip()]
+by_id = {r.get("id"): r for r in resps}
+init = by_id[1]["result"]
+health = by_id[2]["result"]
+assert init["protocolVersion"] == 1
+assert health.get("ok") is True, health
+print(f"proto={init['protocolVersion']},engine={health.get('engine')},pool_total={health.get('pool',{}).get('total')}")
+PY
+)"
+  ACP_RC=$?
+  set -e
+  if [[ "${ACP_RC}" -eq 0 ]]; then
+    ok "geminidockd + acp_server.py ACP v1 握手与健康检查通过 (${ACP_TEST})"
+  else
+    fail "acp_server.py / geminidockd 检查失败: ${ACP_TEST}"
   fi
 fi
 

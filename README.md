@@ -2,7 +2,7 @@
 
 # GeminiDock
 
-[![macOS CI](https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg)](https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml)
+[![macOS CI](https://github.com/miounet11/geminidock/actions/workflows/ci.yml/badge.svg)](https://github.com/miounet11/geminidock/actions/workflows/ci.yml)
 [![Platform: macOS 15+ Apple Silicon](https://img.shields.io/badge/macOS-15%2B%20(Apple%20Silicon)-000000?logo=apple&logoColor=white)](docs/setup.md)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B%20(零第三方依赖)-3776AB?logo=python&logoColor=white)](docs/setup.md)
 [![Swift AX Helper](https://img.shields.io/badge/Swift-原生%20AX%20API-F05138?logo=swift&logoColor=white)](docs/reference.md)
@@ -13,6 +13,15 @@
 
 > [!IMPORTANT]
 > **平台限制**：本项目强依赖 Google 官方 macOS 原生客户端 `/Applications/Gemini.app`，因此**仅支持 Apple Silicon（M1–M4+ `arm64`）与 macOS 15 (Sequoia)+**，不支持 Intel x86 Mac，暂不支持 Windows（Windows 用户可考虑基于 Gemini 网页端的同类方案，如 [GemLatch](https://github.com/DicSeek/gemlatch)）。
+
+---
+
+## v2.0.0 新能力一览（ACP v1 + 异步并发 MCP v2 + 常驻守护进程）
+
+- **常驻守护进程 `geminidockd` + Swift `serve` 模式**：持久维护 `gemini-ax-helper serve` 与 Unix Socket（`daemon.sock`），省去每轮冷启 Swift 进程开销，支持 `result.md` 增量流式推送与 `4s` `poll-tick`。
+- **原生 ACP v1 Peer（`geminidock-acp`）**：完整支持 `initialize`、`_clavue/health`、`session/new|prompt|steer|cancel|close` 与流式 `session/update`，自动接入 Clavue（`~/.clavue/acp-peers/gemini-desktop.json`）及轻量级 ACP 编排器。
+- **异步并发 MCP v2（9 工具）**：新增 `submit`（非阻塞 ~1.7s 返回 `task_id`）、`wait`、`steer`、`cancel`、`pool_status`、`prepare_pool`，并保留向后兼容的 `dispatch`、`followup`、`status`——彻底避开客户端 60s MCP 超时。
+- **祖先暖槽降级 + `.geminidock-tasks/` 零污染**：子仓库（如 `~/dev/myapp`）可直接复用已连接父目录（如 `~/dev`）的空闲暖槽，并通过 `--task-root mount` 把任务交接目录放到 `~/dev/.geminidock-tasks/`，完全不弄脏目标 Git 仓；支持软抢占、`--no-reserve` 与 `release-slot` 立即释槽。
 
 ---
 
@@ -75,23 +84,25 @@ Gemini.app 的任务（Task）模式目前**不支持单独调节思考强度（
 
 ## 四步快速上手
 
-### 第 1 步：下载并安装核心程序
+### 第 1 步：下载并安装 / 原地升级到 v2.0.0
 
 ```bash
-git clone https://github.com/hejingzhouai/geminidock.git
+git clone https://github.com/miounet11/geminidock.git
 cd geminidock
 bash install.sh --add-path
 ```
 
 > [!TIP]
-> `install.sh` 会把核心文件安装到 `~/.local/share/geminidock`，使用本机 `swiftc` 全新编译 `gemini-ax-helper`（天然无 `com.apple.quarantine` 隔离标记），并创建 `~/.local/bin/geminidock` 与 `~/.local/bin/gemini-app-run` 两条命令软链（完全等价）。
+> - **已有老版本（v1.x）原地升级**：在原仓库目录 `git pull --ff-only origin main` 后再执行 `bash install.sh --add-path && bash scripts/setup-agent.sh --agent all`，会自动优雅停止旧 `geminidockd`、本机重编 `gemini-ax-helper` 并保留/更新所有宿主配置（自动生成 `.bak` 备份）。
+> - **多台 Mac 一键给 Grok Build / Agent 升级**：直接复制 [docs/multi-mac-prompt.md](docs/multi-mac-prompt.md) 里的完整提示词发给目标机器上的 Grok Build 即可。
+> - `install.sh` 会将核心文件安装到 `~/.local/share/geminidock`，使用本机 `swiftc` 干净编译 `gemini-ax-helper`（无 Gatekeeper 隔离），并创建 `geminidock`、`gemini-app-run`、`geminidock-acp`、`geminidockd` 软链到 `~/.local/bin`。
 
 ### 第 2 步：一键接入你的宿主 Agent
 
 一条命令完成 MCP 配置、Skill 安装与规则写入（修改已有配置文件前自动生成 `.bak` 备份，支持重复幂等执行）：
 
 ```bash
-# 自动检测并一次性接入本机所有已安装宿主（Antigravity / Codex / Claude Code / Cursor）：
+# 自动检测并一次性接入本机所有已安装宿主（Antigravity / Codex / Claude Code / Cursor / Clavue / Grok Build）：
 bash scripts/setup-agent.sh --agent all
 
 # 或按需单独接入：
@@ -99,6 +110,8 @@ bash scripts/setup-agent.sh --agent antigravity
 bash scripts/setup-agent.sh --agent codex
 bash scripts/setup-agent.sh --agent claude
 bash scripts/setup-agent.sh --agent cursor
+bash scripts/setup-agent.sh --agent clavue
+bash scripts/setup-agent.sh --agent grok
 ```
 
 > [!NOTE]
@@ -137,35 +150,47 @@ bash scripts/doctor.sh
 
 ## 日常使用
 
-### 方式 A：通过 MCP 口头指挥（推荐）
+### 方式 A：通过异步并发 MCP v2 指挥（推荐）
 
-直接在主 Agent 对话框里说即可：
+直接把任务交给主 Agent，主 Agent 会优先使用异步非阻塞工具流：**`submit`（秒级返回 `task_id`）→ `wait(max_wait_sec=45)` / `status` →（需要时）`steer` / `cancel`**，也可在长任务期间并发查询 `pool_status`。
 
-- *「让 Gemini App 去 `/Users/me/projects/my-app` 帮我给 `src/parser.py` 补齐单元测试并跑通，做完给我总结。」*
-- *「在刚才那个 Gemini App 对话里追问一下，再补上空输入的边界测试。」*
-- *「查一下 Gemini App 现在有没有在跑的任务。」*
-
-`gemini-app` MCP 暴露 3 个工具：
+`gemini-app` MCP v2 共暴露 **9 个工具**：
 
 | MCP 工具 | 参数 | 用途 |
 | :--- | :--- | :--- |
-| `dispatch` | `dir`, `brief_text`, `timeout`（分钟，默认 `15`） | 派发新任务并等待完成，返回 `{ result_path, conv_id, result }` |
-| `followup` | `conv_id`, `dir`, `text`, `timeout` | 在同一对话 `conv_id` 内追问续做 |
-| `status` | `all`（布尔值，默认 `false`） | 查看当前在跑与历史任务状态 |
+| `submit` | `dir`, `brief_text`, `mode`, `clean_repo`, `no_reserve`, `conv_id`, `timeout` | 非阻塞派发或追问，毫秒~秒级返回 `{ ok, task_id, conv_id }` |
+| `wait` | `task_id`, `max_wait_sec`（默认 `45`） | 等待任务完成并回收结果（避免 60s MCP 客户端超时，未完可再调一次） |
+| `steer` | `task_id`, `message` | 中途向运行中任务改派/纠偏 |
+| `cancel` | `task_id` | 停止运行中任务并释放槽位 |
+| `pool_status` | （无） | 毫秒级查看所有挂载槽位忙闲与活跃任务 |
+| `prepare_pool` | `dir`, `count` | 后台预热指定父目录复用槽位 |
+| `dispatch` | `dir`, `brief_text`, `timeout`（分钟，默认 `15`） | 兼容旧版同步派发并等待完成 |
+| `followup` | `conv_id`, `dir`, `text`, `timeout` | 兼容旧版同会话同步追问 |
+| `status` | `task_id` / `all` | 查看指定任务或全部任务状态 |
 
-### 方式 B：通过 CLI 直接调用（`geminidock` / `gemini-app-run`）
+### 方式 B：通过原生 ACP v1（Clavue / 编排器直连）
+
+`setup-agent.sh --agent clavue`（或 `--agent all`）会自动写入 `~/.clavue/acp-peers/gemini-desktop.json`，直接通过标准 ACP v1 stdio（`geminidock-acp`）流式双向联调：
 
 ```bash
-# 1. 派一件活并等待结果（退出码 0 时 stdout 最后一行打印 result.md 绝对路径）
-geminidock --dir ~/projects/my-app --brief examples/brief-template.md --timeout 20
+clavue peers list --json | grep -A 5 gemini-desktop
+clavue acp-fleet probe --peer gemini-desktop --cwd ~/dev/my-app --timeout 90s --json
+```
+
+### 方式 C：通过 CLI 直接调用（`geminidock` / `gemini-app-run`）
+
+```bash
+# 1. 派一件活并把交接目录放到父挂载根目录 .geminidock-tasks（不污染目标 Git 仓）
+geminidock --dir ~/dev/my-app --brief examples/brief-template.md --task-root mount --no-reserve --timeout 20
 
 # 2. 在同一对话里追问
-geminidock --dir ~/projects/my-app --conv-id <conv_id> --brief /tmp/followup.md
+geminidock --dir ~/dev/my-app --conv-id <conv_id> --brief /tmp/followup.md
 
-# 3. 查状态 / 查槽位 / 查挂载 / 环境自检
+# 3. 查状态 / 查槽位 / 立即释槽 / 环境自检
 geminidock status --all
 geminidock pool-status
-geminidock resolve-mount --dir ~/projects/my-app
+geminidock release-slot --conv-id <conv_id>
+geminidock resolve-mount --dir ~/dev/my-app
 geminidock check
 ```
 
@@ -209,6 +234,7 @@ bash setup-mcp.sh
 | **提示非 Apple Silicon 或 macOS < 15** | 官方 `/Applications/Gemini.app` 仅支持 M 系列芯片与 macOS 15+ | 无法在 Intel Mac 或旧系统运行；Windows / 其他平台可参考基于网页端的方案（如 [GemLatch](https://github.com/DicSeek/gemlatch)）。 |
 | **退出码 `10`**（缺少辅助功能权限） | 宿主应用或 `gemini-ax-helper` 未获 macOS TCC 授权，或宿主升级后旧授权失效 | 运行 `bash scripts/doctor.sh` 查看当前宿主应用名，在「辅助功能」里添加；若已在列表里请先点 **`-` 删除再重加**，必要时 `⌘Q` 重启宿主应用。 |
 | **系统弹窗「Apple 无法验证 gemini-ax-helper」** | 下载的压缩包预编译副本带 `com.apple.quarantine` 标记 | 运行 `xcode-select --install` 后重跑 `bash install.sh`，本机 `swiftc` 全新编译即可彻底消除。 |
+| **退出码 `11` / `screen_locked: true`** | macOS 处于锁屏状态或 Gemini.app 未打开主窗口 | 若提示 `CGSSessionScreenIsLocked=1`，解锁 Mac 屏幕后重试即可；否则确认已登录 `/Applications/Gemini.app` |
 | **退出码 `13`**（目录未连 / 无空闲槽位） | 项目目录不在当前账号已连接父目录内，或尚未预建槽位 | 先在 Gemini App「设置 → 任务 → 关联的文件夹」添加父目录，再运行 `gemini-app-run prepare-pool --dir <父目录> --count 2`；多账号用户可跑 `geminidock check` 确认当前激活账号。 |
 | **退出码 `15`**（助手编译/运行失败） | 未装 `swiftc` 或二进制损坏 | 执行 `xcode-select --install` 后重跑 `bash install.sh`。 |
 | **GUI 宿主拉不起 `gemini-app` MCP** | GUI 应用默认最小 `PATH` 找不到 Python 或 CLI | 重新执行 `bash scripts/setup-agent.sh --agent <宿主>` 并 `⌘Q` 重启宿主应用。 |

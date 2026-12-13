@@ -12,6 +12,7 @@ __pycache__/
 
 # Runtime / Handoff artifacts
 .gemini-task/
+.geminidock-tasks/
 input/
 Input/
 *.bak

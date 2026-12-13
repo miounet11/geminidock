@@ -2,6 +2,22 @@
 
 本项目所有重要变更均记录于此。
 
+## [2.0.0] - 2026-12-13
+
+### 新增
+- **常驻守护进程 `geminidockd`（Unix Socket + Swift `serve` 常驻模式）**：`ax_helper.swift` 新增 `serve` NDJSON 常驻模式与 `poll-tick` 单次轮询；`geminidockd.py` 维护优先级 AX 队列、`result.md` 增量流式事件订阅与自动续跑，消除每轮冷启 Swift 进程开销。
+- **原生 ACP v1 服务端（`acp_server.py` / `geminidock-acp`）**：完整支持 `initialize`、`_clavue/health`、`session/new|load|resume|list|set_mode|set_config_option|prompt|steer|cancel|status|close` 与流式 `session/update`（`agent_message_chunk`）+ `_clavue/progress`；`setup-agent.sh` 自动注册 `~/.clavue/acp-peers/gemini-desktop.json`。
+- **异步并发 MCP v2（9 工具）**：`mcp_server.py` 升级为 `ThreadPoolExecutor(max_workers=16)` 并发架构，新增 `submit`（非阻塞 ~1.7s 返回 `task_id`）、`wait`、`steer`、`cancel`、`pool_status`、`prepare_pool`，并保留向后兼容的 `dispatch`、`followup`、`status`，彻底规避 60s MCP 调用超时。
+- **祖先暖槽降级与零仓库污染**：`gemini-app-run` 支持子目录自动降级复用已连接祖先目录（如 `~/dev`）暖槽、软抢占 `reserved` 槽位、`--no-reserve`、`release-slot` 立即释槽、`--task-root mount`（任务目录放到 `<mount>/.geminidock-tasks/` 保持目标 Git 仓干净）以及 `continue-conv --skip-post-wait`。
+- **全宿主接入与多机升级方案**：`setup-agent.sh` 新增 `clavue` 与 `grok`（Grok Build），`install.sh` 升级时自动优雅关闭旧 `geminidockd` 并重编原生助手；新增 `VERSION`、`docs/multi-mac-prompt.md` 与 `test_geminidock_v2_acp_daemon.py`。
+
+### 修复与加固（真机联调实测）
+- **修复 `AXSplitGroup` `AXSplitter` 误匹配**：`ax_helper.swift` 的 `findSplitGroupChildren()` 过滤 `AXSplitter`，解决 `findContentContainer()` 落到分隔条导致正文与芯片检测失败的问题。
+- **修复 SwiftUI 虚拟化侧栏句柄回收**：`listSidebarConversations()` 改为单趟遍历抓取 `id`/`desc`，并为 `preferredConvIds` 增加 `findSidebarConversationWithScroll` 滚动回退。
+- **修复后台输入框与新槽位判定**：移除后台窗口 `AXTextArea` `kAXEnabledAttribute == false` 误判；`isSidebarConversationAlreadySelected()` 补充 `hasExactFolderChip` 校验；`selectReusableMountedConversation()` 轮询等待目录芯片渲染（最多 `0.6s`）。
+- **新增锁屏快速失败诊断**：`isScreenLocked()` 检测 `CGSSessionScreenIsLocked=1`，锁屏时 `<10ms` 返回 `screen_locked: true` 提示，不再空等 14s。
+- **多轮续跑与并发竞态加固**：`geminidockd.py` 修复 `_submit_task` `TOCTOU` 双重租约竞态与 `DaemonClient.ensure_running` 多客户端并发自启竞态，并在 `continue-conv` 遇到「仍在进行中」时自动重试；`acp_server.py` 与 `mcp_server.py` 补全 `-32700`/`-32600`/`-32603` 异常兜底、`subprocess.run` 超时与 `_safe_mtime`。
+
 ## [1.1.1] - 2026-12-12
 
 ### 修复与改进

@@ -2,14 +2,14 @@
 
 # GeminiDock
 
-[![macOS CI](https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg)](https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml)
+[![macOS CI](https://github.com/miounet11/geminidock/actions/workflows/ci.yml/badge.svg)](https://github.com/miounet11/geminidock/actions/workflows/ci.yml)
 [![Platform: macOS 15+ Apple Silicon](https://img.shields.io/badge/macOS-15%2B%20(Apple%20Silicon)-000000?logo=apple&logoColor=white)](docs/setup.md)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B%20(Zero%20Deps)-3776AB?logo=python&logoColor=white)](docs/setup.md)
 [![Swift AX Helper](https://img.shields.io/badge/Swift-Native%20AX%20API-F05138?logo=swift&logoColor=white)](docs/reference.md)
 [![MCP Ready](https://img.shields.io/badge/MCP-Stdio%20Server-10B981)](docs/agents.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Turn the native macOS **`/Applications/Gemini.app` (Task Mode)** into a zero-popup background CLI and MCP subagent — so **Antigravity**, **Codex (CLI & ChatGPT Desktop)**, **Claude Code**, **Cursor**, or **OpenClaw** can delegate coding, testing, docs, and repo research to Gemini App in the background, collect `result.md`, and follow up inside the same conversation without stealing focus or interrupting your desktop.
+Turn the native macOS **`/Applications/Gemini.app` (Task Mode)** into a zero-popup background CLI, persistent Unix-socket daemon (`geminidockd`), **native ACP v1 server (`geminidock-acp`)**, and **async 9-tool MCP v2** subagent — so **Antigravity**, **Codex (CLI & ChatGPT Desktop)**, **Claude Code**, **Cursor**, **Clavue**, **Grok Build**, or **OpenClaw** can delegate coding, testing, docs, and repo research to Gemini App in the background, stream progress, and follow up inside the same conversation without stealing focus.
 
 > [!IMPORTANT]
 > **Platform Requirements**: Because Google's official `/Applications/Gemini.app` is an `arm64`-only macOS 15+ app, GeminiDock **only supports Apple Silicon Macs (M1–M4+) running macOS 15 (Sequoia)+**. Intel Macs and Windows are not supported (Windows users can look at Gemini Web-based workflows such as [GemLatch](https://github.com/DicSeek/gemlatch)).
@@ -28,12 +28,12 @@ Turn the native macOS **`/Applications/Gemini.app` (Task Mode)** into a zero-pop
 ## Quick Start (4 Steps)
 
 ```bash
-# 1. Clone and install (Apple Silicon + macOS 15+, compiles native Swift AX helper locally)
-git clone https://github.com/hejingzhouai/geminidock.git
+# 1. Clone or upgrade (Apple Silicon + macOS 15+, compiles native Swift AX helper locally)
+git clone https://github.com/miounet11/geminidock.git
 cd geminidock
 bash install.sh --add-path
 
-# 2. Wire up Antigravity / Codex / Claude Code / Cursor automatically
+# 2. Wire up Antigravity / Codex / Claude Code / Cursor / Clavue / Grok Build
 bash scripts/setup-agent.sh --agent all
 
 # 3. Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility
@@ -47,7 +47,7 @@ geminidock prepare-pool --dir ~/projects --count 2
 bash scripts/doctor.sh
 ```
 
-Restart your host app (`⌘Q` and reopen) to load the `gemini-app` MCP tools (`dispatch`, `followup`, `status`).
+Restart your host app (`⌘Q` and reopen) to load the `gemini-app` MCP v2 tools (`submit`, `wait`, `steer`, `cancel`, `pool_status`, `prepare_pool`, `dispatch`, `followup`, `status`), or probe the native Clavue ACP peer via `clavue acp-fleet probe --peer gemini-desktop`. For multi-Mac Grok Build upgrades, see [docs/multi-mac-prompt.md](docs/multi-mac-prompt.md).
 
 ---
 

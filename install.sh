@@ -51,7 +51,7 @@ BIN_DIR="$HOME/.local/bin"
 BIN_LINK="$BIN_DIR/gemini-app-run"
 DOCK_LINK="$BIN_DIR/geminidock"
 
-echo "=== GeminiDock 安装 ==="
+echo "=== GeminiDock v2.0.0 安装/升级 ==="
 
 # 1. 系统与架构检查（macOS 15+ & Apple Silicon arm64，对齐官方 Gemini.app 最低要求）
 OS_NAME="$(uname -s)"
@@ -103,9 +103,12 @@ fi
 
 # 2. 复制核心文件与脚本到 $INSTALL_DIR
 FILES_TO_COPY=(
+  "VERSION"
   "gemini-app-run"
   "ax_helper.swift"
   "run_status.py"
+  "geminidockd.py"
+  "acp_server.py"
   "mcp_server.py"
   "setup-mcp.sh"
   "install.sh"
@@ -135,12 +138,31 @@ else
     fi
   done
   chmod +x "$INSTALL_DIR/gemini-app-run"
+  [[ -f "$INSTALL_DIR/geminidockd.py" ]] && chmod +x "$INSTALL_DIR/geminidockd.py"
+  [[ -f "$INSTALL_DIR/acp_server.py" ]] && chmod +x "$INSTALL_DIR/acp_server.py"
   [[ -f "$INSTALL_DIR/setup-mcp.sh" ]] && chmod +x "$INSTALL_DIR/setup-mcp.sh"
   [[ -f "$INSTALL_DIR/install.sh" ]] && chmod +x "$INSTALL_DIR/install.sh"
   [[ -f "$INSTALL_DIR/uninstall.sh" ]] && chmod +x "$INSTALL_DIR/uninstall.sh"
   [[ -f "$INSTALL_DIR/mcp_server.py" ]] && chmod +x "$INSTALL_DIR/mcp_server.py"
   if [[ -d "$INSTALL_DIR/scripts" ]]; then
     chmod +x "$INSTALL_DIR/scripts/"*.sh 2>/dev/null || true
+  fi
+  # 若旧版 geminidockd 正在运行，优雅关闭以便使用新编译的 gemini-ax-helper
+  STATE_DIR="${GEMINI_APP_RUN_STATE_DIR:-/tmp/gemini-app-run-state}"
+  if [[ -S "$STATE_DIR/daemon.sock" ]]; then
+    python3 - "$STATE_DIR/daemon.sock" <<'PY' >/dev/null 2>&1 || true
+import json, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(2.0)
+    s.connect(sys.argv[1])
+    s.sendall((json.dumps({"id": 1, "method": "shutdown", "params": {}}) + "\n").encode())
+    s.recv(4096)
+PY
+  elif [[ -f "$STATE_DIR/daemon.pid" ]]; then
+    OLD_DPID="$(cat "$STATE_DIR/daemon.pid" 2>/dev/null || true)"
+    if [[ -n "$OLD_DPID" ]]; then
+      kill "$OLD_DPID" 2>/dev/null || true
+    fi
   fi
 fi
 
@@ -224,7 +246,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
 else
   ln -sf "$INSTALL_DIR/gemini-app-run" "$BIN_LINK"
   ln -sf "$INSTALL_DIR/gemini-app-run" "$DOCK_LINK"
-  echo "✓ 已安装命令软链: $DOCK_LINK 与 $BIN_LINK -> $INSTALL_DIR/gemini-app-run"
+  [[ -f "$INSTALL_DIR/acp_server.py" ]] && ln -sf "$INSTALL_DIR/acp_server.py" "$BIN_DIR/geminidock-acp"
+  [[ -f "$INSTALL_DIR/geminidockd.py" ]] && ln -sf "$INSTALL_DIR/geminidockd.py" "$BIN_DIR/geminidockd"
+  echo "✓ 已安装命令软链: $DOCK_LINK, $BIN_LINK, $BIN_DIR/geminidock-acp, $BIN_DIR/geminidockd"
   if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
     SHELL_RC="$(detect_shell_rc)"
     SH_NAME="$(basename "${SHELL:-/bin/zsh}")"

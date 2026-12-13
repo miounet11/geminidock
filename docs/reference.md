@@ -7,19 +7,24 @@
 ## 1. CLI 子命令一览（`gemini-app-run`）
 
 ```bash
-# 派发新任务（阻塞等待 result.md 末行出现 DONE 或超时）
-gemini-app-run --dir <项目目录> --brief <任务书.md> [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
+# 派发新任务（支持 --task-root mount 将交接目录放父挂载根 .geminidock-tasks 保持目标仓干净）
+gemini-app-run --dir <项目目录> --brief <任务书.md> [--task-root project|mount] [--no-reserve] [--timeout 15] [--poll 2] [--allow-folder-menu]
 
 # 在已有 Gemini App 对话中追问续做
-gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--timeout 15]
+gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--task-root project|mount] [--no-reserve] [--timeout 15]
 
 # 会话复用池与目录挂载管理
 gemini-app-run prepare-pool --dir <父目录> [--count 2]
 gemini-app-run pool-status
 gemini-app-run pool-free --dir <项目目录> [--json]
+gemini-app-run release-slot --conv-id <conv_id>
 gemini-app-run resolve-mount --dir <项目目录> [--json]
 gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>
+
+# 常驻守护进程与原生 ACP v1 服务
+geminidockd [--state-dir /tmp/gemini-app-run-state]
+geminidock-acp
 
 # 状态观测与排查
 gemini-app-run status [--all]
@@ -32,7 +37,7 @@ gemini-app-run dismiss-backup-prompt
 
 ```bash
 bash install.sh [--dry-run] [--add-path] [--skip-check] [--no-compile] [--prefix <目录>]
-bash scripts/setup-agent.sh --agent <antigravity|codex|claude|cursor|all> [--dry-run] [--no-agents-md]
+bash scripts/setup-agent.sh --agent <antigravity|codex|claude|cursor|clavue|grok|all> [--dry-run] [--no-agents-md]
 bash scripts/doctor.sh
 bash setup-mcp.sh [--port 18765] [--dry-run] [--uninstall]
 bash uninstall.sh [--dry-run] [--all]

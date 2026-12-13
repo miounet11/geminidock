@@ -16,7 +16,9 @@ usage() {
   antigravity   接入 Antigravity（~/.gemini/config/mcp_config.json + ~/.agents/skills/gemini-app）
   codex         接入 Codex CLI / ChatGPT 桌面端（~/.codex/config.toml + ~/.codex/skills/gemini-app + AGENTS.md）
   claude        接入 Claude Code（~/.claude/skills/gemini-app + claude mcp add）
-  cursor        接入 Cursor（~/.cursor/mcp.json）
+  cursor        接入 Cursor（~/.cursor/mcp.json + ~/.cursor/skills/gemini-app）
+  clavue        接入 Clavue（~/.clavue/mcp.json + ~/.clavue/acp-peers/gemini-desktop.json + ~/.clavue/skills/gemini-app）
+  grok          接入 Grok Build（~/.grok/config.toml + ~/.grok/skills/gemini-app）
   all           自动检测本机已安装的宿主并一次性全部接入
 
 选项 / Options:
@@ -53,10 +55,12 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # 优先使用已安装目录中的 mcp_server.py，若尚未运行 install.sh 则回退仓库目录
 if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
   MCP_SERVER_PATH="$INSTALL_DIR/mcp_server.py"
+  ACP_SERVER_PATH="$INSTALL_DIR/acp_server.py"
   SKILL_SRC="$INSTALL_DIR/skills/gemini-app"
   SNIPPET_SRC="$INSTALL_DIR/AGENTS-snippet.md"
 else
   MCP_SERVER_PATH="$REPO_DIR/mcp_server.py"
+  ACP_SERVER_PATH="$REPO_DIR/acp_server.py"
   SKILL_SRC="$REPO_DIR/skills/gemini-app"
   SNIPPET_SRC="$REPO_DIR/AGENTS-snippet.md"
 fi
@@ -212,11 +216,14 @@ setup_cursor() {
   echo ""
   echo "--- 配置 Cursor ---"
   local cfg="$HOME/.cursor/mcp.json"
+  local skill_dest="$HOME/.cursor/skills/gemini-app"
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] 将合并写入 $cfg -> mcpServers.gemini-app"
+    echo "[dry-run] 将合并写入 $cfg -> mcpServers.gemini-app 并安装 Skill 到 $skill_dest"
     return
   fi
-  mkdir -p "$(dirname "$cfg")"
+  mkdir -p "$(dirname "$cfg")" "$skill_dest"
+  cp -R "$SKILL_SRC/." "$skill_dest/"
+  echo "✓ 已安装 Cursor Skill: $skill_dest/SKILL.md"
   "$PYTHON_BIN" - "$cfg" "$PYTHON_BIN" "$MCP_SERVER_PATH" "$MCP_PATH_ENV" <<'PY'
 import json, shutil, sys
 from pathlib import Path
@@ -238,14 +245,102 @@ PY
   echo "✓ 已写入 Cursor MCP: ${cfg}（重启 Cursor 生效）"
 }
 
+setup_clavue() {
+  echo ""
+  echo "--- 配置 Clavue (MCP + 原生 ACP Peer) ---"
+  local cfg="$HOME/.clavue/mcp.json"
+  local peer_cfg="$HOME/.clavue/acp-peers/gemini-desktop.json"
+  local skill_dest="$HOME/.clavue/skills/gemini-app"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] 将写入 ${cfg}、${peer_cfg} 与 ${skill_dest}"
+    return
+  fi
+  mkdir -p "$(dirname "$cfg")" "$(dirname "$peer_cfg")" "$skill_dest"
+  cp -R "$SKILL_SRC/." "$skill_dest/"
+  echo "✓ 已安装 Clavue Skill: $skill_dest/SKILL.md"
+  "$PYTHON_BIN" - "$cfg" "$PYTHON_BIN" "$MCP_SERVER_PATH" "$MCP_PATH_ENV" "$peer_cfg" "$ACP_SERVER_PATH" <<'PY'
+import json, shutil, sys
+from pathlib import Path
+cfg_path, py_bin, srv_path, env_path, peer_path, acp_path = (
+    Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], Path(sys.argv[5]), sys.argv[6]
+)
+data = {}
+if cfg_path.is_file():
+    shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
+    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        data = {}
+servers = data.setdefault("mcpServers", {})
+servers["gemini-app"] = {
+    "command": py_bin,
+    "args": [srv_path],
+    "env": {"PATH": env_path},
+}
+cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+peer_doc = {
+    "id": "gemini-desktop",
+    "title": "Gemini Desktop (Task Mode via GeminiDock)",
+    "kind": "native-acp-server",
+    "argv": [py_bin, acp_path],
+    "checkBinary": py_bin,
+    "handshake": {
+        "protocolVersion": 1,
+        "sendInitialized": True,
+        "initTimeoutMs": 10000,
+        "sessionNewTimeoutMs": 10000,
+    },
+    "stripPrefixes": ["ANTHROPIC_", "OPENAI_", "XAI_"],
+    "permissions": {"readOnlyMode": "plan", "defaultMode": "default"},
+    "configMap": {
+        "modelOptionId": "model",
+        "modeOptionId": "mode",
+        "steerMethod": "session/steer",
+        "supportsClavueMeta": True,
+    },
+    "strengths": ["planning", "review", "research", "bounded_edit", "web_browse"],
+}
+peer_path.write_text(json.dumps(peer_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+  echo "✓ 已写入 Clavue MCP (${cfg}) 与原生 ACP Peer (${peer_cfg})"
+}
+
+setup_grok() {
+  echo ""
+  echo "--- 配置 Grok Build ---"
+  local skill_dest="$HOME/.grok/skills/gemini-app"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] 将安装 Skill 到 $skill_dest 并注册 gemini-app MCP"
+    return
+  fi
+  mkdir -p "$skill_dest"
+  cp -R "$SKILL_SRC/." "$skill_dest/"
+  echo "✓ 已安装 Grok Skill: $skill_dest/SKILL.md"
+  local grok_bin=""
+  if command -v grok >/dev/null 2>&1; then
+    grok_bin="grok"
+  elif command -v grobuild >/dev/null 2>&1; then
+    grok_bin="grobuild"
+  fi
+  if [[ -n "$grok_bin" ]]; then
+    "$grok_bin" mcp remove gemini-app >/dev/null 2>&1 || true
+    "$grok_bin" mcp add --scope user -e "PATH=$MCP_PATH_ENV" gemini-app -- "$PYTHON_BIN" "$MCP_SERVER_PATH" >/dev/null 2>&1 || true
+    echo "✓ 已通过 $grok_bin 注册 user 级 MCP: gemini-app"
+  else
+    echo "提示：未检测到 grok/grobuild CLI，跳过 Grok MCP 注册。"
+  fi
+}
+
 case "$AGENT" in
   antigravity) setup_antigravity ;;
   codex) setup_codex ;;
   claude) setup_claude ;;
   cursor) setup_cursor ;;
+  clavue) setup_clavue ;;
+  grok) setup_grok ;;
   all)
     FOUND=0
-    if [[ -d "/Applications/Antigravity.app" || -d "$HOME/.gemini/config" ]]; then
+    if [[ -d "/Applications/Antigravity.app" || -d "$HOME/.gemini/config" || -d "$HOME/.gemini/antigravity-cli" ]]; then
       setup_antigravity; FOUND=1
     fi
     if [[ -d "$HOME/.codex" ]] || command -v codex >/dev/null 2>&1; then
@@ -257,13 +352,19 @@ case "$AGENT" in
     if [[ -d "/Applications/Cursor.app" || -d "$HOME/.cursor" ]]; then
       setup_cursor; FOUND=1
     fi
+    if [[ -d "$HOME/.clavue" ]] || command -v clavue >/dev/null 2>&1 || command -v clavue-go >/dev/null 2>&1; then
+      setup_clavue; FOUND=1
+    fi
+    if [[ -d "$HOME/.grok" ]] || command -v grok >/dev/null 2>&1 || command -v grobuild >/dev/null 2>&1; then
+      setup_grok; FOUND=1
+    fi
     if [[ "$FOUND" -eq 0 ]]; then
-      echo "未自动检测到 Antigravity / Codex / Claude Code / Cursor，请显式指定 --agent <target>。" >&2
+      echo "未自动检测到 Antigravity / Codex / Claude Code / Cursor / Clavue / Grok，请显式指定 --agent <target>。" >&2
       exit 1
     fi
     ;;
   *)
-    echo "错误：不支持的 --agent 值 '$AGENT'（可选：antigravity | codex | claude | cursor | all）" >&2
+    echo "错误：不支持的 --agent 值 '$AGENT'（可选：antigravity | codex | claude | cursor | clavue | grok | all）" >&2
     exit 2
     ;;
 esac
