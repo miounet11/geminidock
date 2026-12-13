@@ -2084,8 +2084,15 @@ def cmd_connect_folder(args) -> int:
         eprint(f"错误：目录不存在或不是文件夹：{target}")
         return 2
     ensure_state_dirs()
+    helper_args = ["connect-folder", "--dir", str(target)]
+    wait_sec = getattr(args, "wait_sec", None)
+    if wait_sec is not None:
+        helper_args.extend(["--wait-sec", str(wait_sec)])
+    if getattr(args, "check_only", False):
+        helper_args.append("--check-only")
+    call_timeout = max(30.0, float(wait_sec or 120.0) + 30.0)
     with fair_lock("connect-folder", LOCK_PRIORITY_LOW):
-        code, data = run_helper_json(["connect-folder", "--dir", str(target)])
+        code, data = run_helper_json(helper_args, timeout_sec=call_timeout)
     if code == 0 and data.get("ok"):
         print(
             f"[gemini-app-run] {data.get('message', '连接完成')} "
@@ -2100,13 +2107,21 @@ def cmd_setup_roots(args) -> int:
     roots = args.roots if args.roots else DEFAULT_PARENT_ROOTS
     ensure_state_dirs()
     failed = 0
+    wait_sec = getattr(args, "wait_sec", None)
+    check_only = bool(getattr(args, "check_only", False))
+    call_timeout = max(30.0, float(wait_sec or 120.0) + 30.0)
     for raw in roots:
         target = Path(raw).expanduser().resolve()
         if not target.exists() or not target.is_dir():
             eprint(f"[gemini-app-run] 跳过不存在的目录：{target}")
             continue
+        helper_args = ["connect-folder", "--dir", str(target)]
+        if wait_sec is not None:
+            helper_args.extend(["--wait-sec", str(wait_sec)])
+        if check_only:
+            helper_args.append("--check-only")
         with fair_lock("setup-roots", LOCK_PRIORITY_LOW):
-            code, data = run_helper_json(["connect-folder", "--dir", str(target)])
+            code, data = run_helper_json(helper_args, timeout_sec=call_timeout)
         if code == 0 and data.get("ok"):
             print(
                 f"[gemini-app-run] 父目录就绪：{target} "
@@ -3393,6 +3408,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steer-file", help="中途插话信号文件路径（steer --now 写入，由本进程消费并停+发新指令）")
     p.add_argument("--quality-gate", action="store_true", help="启用交回自检与自动追问（最多 2 轮，仍不达标降级为 partial）")
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
+    p.add_argument("--wait-sec", type=float, default=None, help="配合 connect-folder / setup-roots 使用，等待用户在官方选择框完成授权的秒数（默认 120）")
+    p.add_argument("--check-only", action="store_true", help="配合 connect-folder / setup-roots 使用，仅检查是否已关联，不唤起选择器")
     p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待 result.md 末行 DONE 的超时时间（单位：分钟，默认 15）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")

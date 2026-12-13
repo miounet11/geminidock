@@ -92,10 +92,11 @@ bash ~/.local/share/geminidock/scripts/doctor.sh
 
 Gemini App 把已连接目录保存为带 HMAC 签名的沙箱书签（Security-Scoped Bookmark，位于 `~/Library/Preferences/com.google.GeminiMacOS.plist`），外部进程无法伪造，因此需在 App 内手动添加一次顶层父目录：
 
-1. 打开 `/Applications/Gemini.app`；
-2. 打开 **设置（`⌘,`）→ 任务 → 关联的文件夹**；
-3. 添加你的顶层项目目录（如 `~/projects` 或 `~/work`）；
-4. 终端验证是否命中：
+1. 任选以下 1 种方式添加顶层父目录（如 `~/dev`、`~/projects` 或 `~/work`）：
+   - **半自动引导**：运行 `geminidock connect-folder --dir ~/dev`，会自动唤起官方文件夹选择框，选中后点「选择」→「允许」；
+   - **拖拽授权**：直接从 Finder 把 `~/dev` 拖入 `/Applications/Gemini.app` 主窗口并点「允许」；
+   - **手动入口**：在 Gemini.app 新建对话切到「任务」模式 → 点「文件夹 → 添加新文件夹…」，或按 `⌘,` 先在「常规」确认任务模式总开关已开，再搜索 **关联的文件夹** 添加；
+2. 终端验证是否命中：
    ```bash
    gemini-app-run resolve-mount --dir ~/projects
    ```

@@ -136,7 +136,10 @@ bash scripts/setup-agent.sh --agent grok
 
 ### 第 4 步：连接项目父目录、预建槽位并自检
 
-1. 打开 `/Applications/Gemini.app` → **设置 → 任务 → 关联的文件夹**，添加你的顶层项目父目录（例如 `~/projects` 或 `~/work`）。连一次父目录后，下面所有子仓库都会自动命中，无需逐个连接。
+1. 任选以下 1 种方式把你的顶层项目父目录（例如 `~/dev`、`~/projects` 或 `~/work`）授权给 Gemini.app（连一次父目录后，下面所有子仓库都会自动命中）：
+   - **半自动引导（推荐）**：运行 `geminidock connect-folder --dir ~/dev`，会自动唤起官方「添加新文件夹」选择框，只需选中目录点「选择」→「允许」；
+   - **最省事**：直接从 Finder 把 `~/dev` **拖入 Gemini.app 主窗口**并点「允许」；
+   - **手动入口**：在 Gemini.app 新建对话切到「任务」模式 → 点左下角「文件夹 → 添加新文件夹…」，或按 `⌘,` 先在「常规」确认任务模式总开关已开，再搜索「关联的文件夹」添加。
 2. 预建 2 个后台复用会话槽位，并运行环境自检：
 
 ```bash
@@ -235,7 +238,7 @@ bash setup-mcp.sh
 | **退出码 `10`**（缺少辅助功能权限） | 宿主应用或 `gemini-ax-helper` 未获 macOS TCC 授权，或宿主升级后旧授权失效 | 运行 `bash scripts/doctor.sh` 查看当前宿主应用名，在「辅助功能」里添加；若已在列表里请先点 **`-` 删除再重加**，必要时 `⌘Q` 重启宿主应用。 |
 | **系统弹窗「Apple 无法验证 gemini-ax-helper」** | 下载的压缩包预编译副本带 `com.apple.quarantine` 标记 | 运行 `xcode-select --install` 后重跑 `bash install.sh`，本机 `swiftc` 全新编译即可彻底消除。 |
 | **退出码 `11` / `screen_locked: true`** | macOS 处于锁屏状态或 Gemini.app 未打开主窗口 | 若提示 `CGSSessionScreenIsLocked=1`，解锁 Mac 屏幕后重试即可；否则确认已登录 `/Applications/Gemini.app` |
-| **退出码 `13`**（目录未连 / 无空闲槽位） | 项目目录不在当前账号已连接父目录内，或尚未预建槽位 | 先在 Gemini App「设置 → 任务 → 关联的文件夹」添加父目录，再运行 `gemini-app-run prepare-pool --dir <父目录> --count 2`；多账号用户可跑 `geminidock check` 确认当前激活账号。 |
+| **退出码 `13`**（目录未连 / 无空闲槽位） | 项目目录不在当前账号已连接父目录内，或尚未预建槽位 | 先运行 `geminidock connect-folder --dir <父目录>`（或从 Finder 拖入 Gemini 窗口 / 在 `⌘,` 搜索「关联的文件夹」），再运行 `gemini-app-run prepare-pool --dir <父目录> --count 2`；多账号用户可跑 `geminidock check` 确认当前激活账号。 |
 | **退出码 `15`**（助手编译/运行失败） | 未装 `swiftc` 或二进制损坏 | 执行 `xcode-select --install` 后重跑 `bash install.sh`。 |
 | **GUI 宿主拉不起 `gemini-app` MCP** | GUI 应用默认最小 `PATH` 找不到 Python 或 CLI | 重新执行 `bash scripts/setup-agent.sh --agent <宿主>` 并 `⌘Q` 重启宿主应用。 |
 | **关联 `desktop-commander` 后日志报 `RegisterDevice code=13`** | 原始 25 工具（55KB）含 `$schema`/`anyOf`/空 `{}` 触发服务端校验报错 | 使用最新 `bash setup-mcp.sh`（清洗为 17 个标准工具、~9.6KB），在 Gemini App「自定义 → 连接器」移除旧项后重新关联即可。 |

@@ -154,7 +154,7 @@ acct_tag = f"（账号 {alias}）" if alias else ""
 if folders:
     print(f"  [OK]   Gemini.app{acct_tag} 已连接 {len(folders)} 个目录: {', '.join(folders)}")
 else:
-    print(f"  [WARN] Gemini.app{acct_tag} 尚未连接任何项目父目录（请在 Gemini App「设置 → 任务 → 关联的文件夹」添加）")
+    print(f"  [WARN] Gemini.app{acct_tag} 尚未连接任何项目父目录（运行 `geminidock connect-folder --dir ~/dev` 或将目录拖入 Gemini 窗口添加）")
 PY
 fi
 

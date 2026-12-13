@@ -51,7 +51,7 @@ BIN_DIR="$HOME/.local/bin"
 BIN_LINK="$BIN_DIR/gemini-app-run"
 DOCK_LINK="$BIN_DIR/geminidock"
 
-echo "=== GeminiDock v2.0.0 安装/升级 ==="
+echo "=== GeminiDock v2.0.1 安装/升级 ==="
 
 # 1. 系统与架构检查（macOS 15+ & Apple Silicon arm64，对齐官方 Gemini.app 最低要求）
 OS_NAME="$(uname -s)"
@@ -285,8 +285,10 @@ echo "   勾选你的宿主应用（Antigravity / ChatGPT(Codex) / Warp / Termin
 echo "   以及 $INSTALL_DIR/gemini-ax-helper"
 echo "   小技巧：若宿主应用曾更新过版本，请先选中点「-」删除再重新添加。"
 echo ""
-echo "3. 在 Gemini App「设置 → 任务 → 关联的文件夹」添加你的项目父目录（如 ~/projects 或 ~/work），然后预建槽位："
-echo "   gemini-app-run prepare-pool --dir ~/projects --count 2"
+echo "3. 授权项目父目录（如 ~/dev，连一次父目录即可）："
+echo "   geminidock connect-folder --dir ~/dev          # 自动唤起 Gemini 官方文件夹选择框并等待点「允许」"
+echo "   # （或直接把 ~/dev 从 Finder 拖入 Gemini.app 窗口，或在 ⌘, 搜索「关联的文件夹」添加）"
+echo "   gemini-app-run prepare-pool --dir ~/dev --count 3"
 echo "   bash $INSTALL_DIR/scripts/doctor.sh"
 echo ""
 

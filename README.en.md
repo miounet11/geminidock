@@ -41,9 +41,11 @@ bash scripts/setup-agent.sh --agent all
 #    Antigravity.app / ChatGPT.app (Codex) / Warp.app / Terminal.app / Cursor.app
 #    (If a host app was updated, remove it with '-' and re-add with '+')
 
-# 4. Add your parent folder (e.g. ~/projects) in Gemini App Settings -> Tasks -> Connected Folders,
-#    then pre-warm 2 reusable slots and verify:
-geminidock prepare-pool --dir ~/projects --count 2
+# 4. Connect your parent folder (e.g. ~/dev):
+#    Either run `geminidock connect-folder --dir ~/dev` (opens Gemini's official folder picker and waits for Allow),
+#    or drag ~/dev from Finder onto the Gemini.app window, then pre-warm 3 slots and verify:
+geminidock connect-folder --dir ~/dev
+geminidock prepare-pool --dir ~/dev --count 3
 bash scripts/doctor.sh
 ```
 

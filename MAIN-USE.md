@@ -6,8 +6,11 @@
 
 ## 一、连本地文件夹（只能读写已连目录）
 
-- **怎么连**：打开 `/Applications/Gemini.app` → **设置 → 任务 → 关联的文件夹**，添加你的顶层工作父目录（例如 `~/projects`、`~/work`）。
-  - 验证命令：`gemini-app-run resolve-mount --dir ~/projects`
+- **怎么连**（任选其一，只需连一次顶层父目录如 `~/dev` / `~/projects`）：
+  1. 运行 `geminidock connect-folder --dir ~/dev`（自动唤起官方「添加新文件夹」选择框，点「选择」→「允许」即可）；
+  2. 或直接从 Finder 把 `~/dev` 拖入 `/Applications/Gemini.app` 主窗口并点「允许」；
+  3. 或在 Gemini.app 按 `⌘,` 先在「常规」确认任务模式总开关已开，再搜索 **关联的文件夹** 添加。
+  - 验证命令：`gemini-app-run resolve-mount --dir ~/dev`
 - **建议**：直接连顶级父目录，下面所有子仓库都会自动命中，不用逐个项目单独连。
 
 ---

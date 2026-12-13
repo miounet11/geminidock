@@ -250,7 +250,7 @@ class ACPServer:
                 _send_error(
                     req_id,
                     -32002,
-                    f"目标目录 {cwd} 不在 Gemini.app 已连接文件夹内，请先在 Gemini.app「设置 → 任务 → 关联的文件夹」添加父目录。",
+                    f"目标目录 {cwd} 不在 Gemini.app 已连接文件夹内，请先运行 `geminidock connect-folder --dir {Path(cwd).parent}`（或从 Finder 拖入 Gemini 窗口 / 在 ⌘, 搜索「关联的文件夹」）完成一次授权。",
                 )
                 return
 

@@ -865,7 +865,7 @@ class GeminiDockDaemon:
             return {
                 "ok": False,
                 "code": 13,
-                "error": f"目标目录 {project_dir} 不在任何已连接父目录内，请先在 Gemini.app「设置 → 任务 → 关联的文件夹」添加父目录。",
+                "error": f"目标目录 {project_dir} 不在任何已连接父目录内，请先运行 `geminidock connect-folder --dir {project_dir.parent}`（或从 Finder 拖入 Gemini 窗口 / 在 ⌘, 搜索「关联的文件夹」）完成一次授权。",
             }
 
         # Serialize slot selection + AX dispatch + busy lease commit to prevent double-lease TOCTOU

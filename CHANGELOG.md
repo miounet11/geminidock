@@ -2,6 +2,12 @@
 
 本项目所有重要变更均记录于此。
 
+## [2.0.1] - 2026-12-13
+
+### 新增与改进
+- **半自动引导式目录授权（`geminidock connect-folder --dir <目录>`）**：当目标父目录尚未连接时，自动切到 Gemini.app 任务模式并点击「文件夹 → 添加新文件夹…」直接唤起官方 `NSOpenPanel` 目录选择框（支持 `--wait-sec` 轮询等待用户点击「选择 → 允许」以及 `--check-only` 静默检查）；若无法切入任务模式，返回退出码 `12` 并明确提示在 `Gemini.app → ⌘, → 常规` 开启任务模式开关或直接从 Finder 拖入目录。
+- **对齐 Gemini.app v1.153+ 真实界面入口**：全面修正 `README.md`、`README.en.md`、`MAIN-USE.md`、`docs/setup.md`、`docs/reference.md`、`docs/multi-mac-prompt.md` 与报错文案，移除已不存在的「设置 → 任务 → 关联的文件夹」旧路径，改为 `geminidock connect-folder` / Finder 拖拽进主窗口 / 新建任务「文件夹 → 添加新文件夹…」/ `⌘,` 搜索「关联的文件夹」。
+
 ## [2.0.0] - 2026-12-13
 
 ### 新增

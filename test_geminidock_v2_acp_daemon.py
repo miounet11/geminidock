@@ -119,6 +119,20 @@ if cmd == "poll-tick":
     print(json.dumps({"ok": True, "code": 0, "conv_id": cid, "conv_found": True, "in_progress": True, "needs_attention": False}))
     sys.exit(0)
 
+if cmd == "connect-folder":
+    target = canon(arg_val("--dir"))
+    wait_sec = arg_val("--wait-sec", "")
+    check_only = "--check-only" in args
+    log({"cmd": cmd, "dir": target, "wait_sec": wait_sec, "check_only": check_only})
+    if target in [canon(c) for c in connected]:
+        print(json.dumps({"ok": True, "code": 0, "folder_mode": "already_connected", "mount_dir": target, "foreground_sec": 0.0}))
+        sys.exit(0)
+    if check_only:
+        print(json.dumps({"ok": False, "code": 13, "folder_mode": "unconnected", "error": "unconnected"}))
+        sys.exit(13)
+    print(json.dumps({"ok": True, "code": 0, "folder_mode": "added", "mount_dir": target, "foreground_sec": 0.0}))
+    sys.exit(0)
+
 if cmd == "stop-conv":
     cid = arg_val("--conv-id")
     log({"cmd": cmd, "conv_id": cid})
@@ -359,6 +373,30 @@ class TestGeminiDockV2(unittest.TestCase):
         finally:
             proc.stdin.close()
             proc.wait(timeout=5)
+
+    def test_connect_folder_forwards_wait_sec_and_check_only(self):
+        """connect-folder 透传 --wait-sec 与 --check-only 给 helper 并正确返回 0/13。"""
+        env = self._env([self.parent_dev])
+        ok_p = subprocess.run(
+            [str(CLI_BIN), "connect-folder", "--dir", str(self.parent_dev), "--wait-sec", "45", "--check-only"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(ok_p.returncode, 0, ok_p.stderr)
+        self.assertIn("mode=already_connected", ok_p.stdout)
+
+        unconn_dir = self.tmp / "other_unconn"
+        unconn_dir.mkdir()
+        err_p = subprocess.run(
+            [str(CLI_BIN), "connect-folder", "--dir", str(unconn_dir), "--wait-sec", "45", "--check-only"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(err_p.returncode, 13, (err_p.stdout, err_p.stderr))
+        logs = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        cf_logs = [x for x in logs if x.get("cmd") == "connect-folder"]
+        self.assertEqual(len(cf_logs), 2)
+        self.assertEqual(cf_logs[0]["wait_sec"], "45.0")
+        self.assertTrue(cf_logs[0]["check_only"])
+        self.assertTrue(cf_logs[1]["check_only"])
 
 
 if __name__ == "__main__":

@@ -1458,7 +1458,7 @@ func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMoun
             mountDir: "",
             foregroundSec: 0,
             prevAppName: prevName,
-            error: "目标目录 \(targetCanonical) 不在任何已连接父目录内（当前已授权：\(authList.isEmpty ? "无" : authList)；菜单项：\(menuList.isEmpty ? "空" : menuList)）。请先在 Gemini「设置 -> 已连接的文件夹」添加父目录后重试。"
+            error: "目标目录 \(targetCanonical) 不在任何已连接父目录内（当前已授权：\(authList.isEmpty ? "无" : authList)；菜单项：\(menuList.isEmpty ? "空" : menuList)）。请先运行 `geminidock connect-folder --dir \(targetCanonical)`（或直接从 Finder 将目录拖入 Gemini.app 窗口，或在「⌘,」搜索「关联的文件夹」）授权后重试。"
         )
     }
 
@@ -2143,11 +2143,21 @@ func executeCommand(
 
     if cmd == "connect-folder" {
         var targetDir = ""
+        var waitSec: Double = 120.0
+        var checkOnly = false
         var i = 1
         while i < args.count {
             if args[i] == "--dir", i + 1 < args.count {
                 targetDir = args[i + 1]
                 i += 2
+            } else if args[i] == "--wait-sec", i + 1 < args.count {
+                if let v = Double(args[i + 1]), v > 0 {
+                    waitSec = v
+                }
+                i += 2
+            } else if args[i] == "--check-only" {
+                checkOnly = true
+                i += 1
             } else {
                 i += 1
             }
@@ -2163,13 +2173,14 @@ func executeCommand(
 
         let activeUserAlias = resolveActiveUserAlias()
         let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
-        if connected.contains(absDir) {
+        if let best = findBestConnectedRoot(targetCanonical: absDir, roots: connected) {
+            let mode = (best == absDir) ? "already_connected" : "parent"
             return JSONResult(
                 ok: true,
                 code: 0,
-                message: "目录已在 Gemini Connected folders 中，无需重复连接",
-                folder_mode: "already_connected",
-                mount_dir: absDir,
+                message: "目录已在 Gemini 关联文件夹中（\(best)），无需重复连接",
+                folder_mode: mode,
+                mount_dir: best,
                 target_dir: absDir,
                 foreground_sec: 0.0,
                 connected_folders: connected,
@@ -2177,15 +2188,114 @@ func executeCommand(
             )
         }
 
-        // 为彻底避免前景抢占与窗口抬升，不再在代码内拉起 NSOpenPanel 强制切前台
+        let manualGuidance = "请任选以下方式完成一次系统目录授权（授权后立即生效）：1) 直接从 Finder 将 \(absDir) 拖入 Gemini.app 主窗口；2) 在 Gemini.app 新建对话 → 切到「任务」模式 → 点左下角「文件夹」→「添加新文件夹…」选择 \(absDir) 并点「允许」；3) 在 Gemini.app 按 ⌘, 搜索「关联的文件夹」添加 \(absDir)。"
+
+        if checkOnly {
+            return JSONResult(
+                ok: false,
+                code: 13,
+                error: "目录 \(absDir) 尚未加入 Gemini「关联的文件夹」。\(manualGuidance)",
+                folder_mode: "unconnected",
+                target_dir: absDir,
+                foreground_sec: 0.0,
+                connected_folders: connected,
+                active_user_alias: activeUserAlias
+            )
+        }
+
+        if isScreenLocked() {
+            return JSONResult(
+                ok: false,
+                code: 11,
+                error: kScreenLockedError,
+                folder_mode: "unconnected",
+                target_dir: absDir,
+                connected_folders: connected,
+                active_user_alias: activeUserAlias,
+                screen_locked: true
+            )
+        }
+
+        guard let (app, axApp) = resolveGeminiApp(cachedApp: &cachedApp, cachedAXApp: &cachedAXApp, launchIfNeeded: true) else {
+            return JSONResult(ok: false, code: 11, error: "无法启动或连接 /Applications/Gemini.app", folder_mode: "unconnected", target_dir: absDir)
+        }
+        guard let mw = ensureMainWindow(axApp, app: app) else {
+            let locked = isScreenLocked()
+            return JSONResult(ok: false, code: 11, error: locked ? kScreenLockedError : "Gemini.app 已运行但未能获取主窗口", folder_mode: "unconnected", target_dir: absDir, screen_locked: locked)
+        }
+        dismissStaleDialogs(axApp)
+
+        guard startNewTask(axApp, mw) else {
+            return JSONResult(
+                ok: false,
+                code: 12,
+                error: "未能切换到 Gemini「任务」模式以唤起文件夹选择器。请先打开 Gemini.app → ⌘, →「常规」确认已开启任务模式 / Mac 本地操作开关，或直接从 Finder 将 \(absDir) 拖入 Gemini.app 主窗口。",
+                folder_mode: "unconnected",
+                target_dir: absDir,
+                connected_folders: connected,
+                active_user_alias: activeUserAlias
+            )
+        }
+
+        let addTitles = ["添加新文件夹", "添加文件夹", "新增資料夾", "Add new folder", "Add folder", "Choose folder", "Select folder"]
+        let menuOutcome = withBackgroundFolderMenu(axApp) { _, items -> (Bool, Bool) in
+            if let addItem = items.first(where: { it in
+                if axString(it, "AXIdentifier") == "performAction" { return true }
+                let t = axString(it, kAXTitleAttribute)
+                let d = axString(it, kAXDescriptionAttribute)
+                let v = axString(it, kAXValueAttribute)
+                return addTitles.contains(where: { kw in t.contains(kw) || d.contains(kw) || v.contains(kw) })
+            }) {
+                return (axPress(addItem) == .success, true)
+            }
+            return (false, false)
+        }
+
+        if menuOutcome.ok && (menuOutcome.value == true) {
+            _ = waitUntil(timeoutSec: 4.0, intervalMs: 100) {
+                getOpenPanel(axApp) != nil || findBestConnectedRoot(targetCanonical: absDir, roots: readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)) != nil
+            }
+            fputs("[gemini-ax-helper] 已唤起 Gemini 官方「添加新文件夹」选择框，请在弹框中选中 \(absDir) 并点击「选择」→「允许」（等待授权最长 \(Int(waitSec))s；也可直接从 Finder 将该目录拖入 Gemini 窗口）...\n", stderr)
+            fflush(stderr)
+        } else {
+            fputs("[gemini-ax-helper] 未能自动点开「添加新文件夹」菜单项；请直接从 Finder 将 \(absDir) 拖入 Gemini.app 窗口，或在 Gemini ⌘, 搜索「关联的文件夹」添加（等待授权最长 \(Int(waitSec))s）...\n", stderr)
+            fflush(stderr)
+        }
+
+        var authorizedRoot: String? = nil
+        var latestConnected = connected
+        _ = waitUntil(timeoutSec: waitSec, intervalMs: 500) {
+            latestConnected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
+            if let best = findBestConnectedRoot(targetCanonical: absDir, roots: latestConnected) {
+                authorizedRoot = best
+                return true
+            }
+            return false
+        }
+
+        if let best = authorizedRoot {
+            let mode = (best == absDir) ? "added" : "parent"
+            return JSONResult(
+                ok: true,
+                code: 0,
+                message: "已完成目录关联授权（\(best)）",
+                folder_mode: mode,
+                mount_dir: best,
+                target_dir: absDir,
+                foreground_sec: 0.0,
+                connected_folders: latestConnected,
+                active_user_alias: activeUserAlias
+            )
+        }
+
         return JSONResult(
             ok: false,
             code: 13,
-            error: "目录 \(absDir) 尚未加入 Gemini「已连接的文件夹」。为防止切前台与窗口浮起，已禁用自动弹 NSOpenPanel；请手动在 Gemini「设置 -> 已连接的文件夹」添加 \(absDir) 一次，随后执行 `gemini-app-run prepare-pool --dir \(absDir)` 即可全程纯后台零弹窗派活。",
+            error: "等待目录 \(absDir) 授权超时（\(Int(waitSec))s）。\(manualGuidance)",
             folder_mode: "unconnected",
             target_dir: absDir,
             foreground_sec: 0.0,
-            connected_folders: connected,
+            connected_folders: latestConnected,
             active_user_alias: activeUserAlias
         )
     }
@@ -2361,7 +2471,7 @@ func executeCommand(
             return JSONResult(
                 ok: false,
                 code: 13,
-                error: "目标目录 \(absDir) 不在任何已连接父目录内。请先在 Gemini「设置 -> 已连接的文件夹」添加父目录，再执行 `gemini-app-run prepare-pool --dir <父目录>`。",
+                error: "目标目录 \(absDir) 不在任何已连接父目录内。请先运行 `geminidock connect-folder --dir <父目录>`（或直接从 Finder 拖入 Gemini 窗口 / 在 ⌘, 搜索「关联的文件夹」）授权后，再执行 `gemini-app-run prepare-pool --dir <父目录>`。",
                 folder_mode: "unconnected",
                 target_dir: absDir,
                 foreground_sec: 0.0
