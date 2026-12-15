@@ -98,6 +98,16 @@ if cmd in ("dispatch", "continue-conv"):
     cid = arg_val("--conv-id") or (pref[0] if pref else "sidebar.conversation.c_v2_default")
     skip_post_wait = "--skip-post-wait" in args
     log({"cmd": cmd, "conv_id": cid, "mount_dir": mount_dir, "model": model_req, "machine_id": machine_id_req, "excluded": excl, "prompt": prompt, "skip_post_wait": skip_post_wait})
+    if cmd == "dispatch" and os.environ.get("FAKE_DISPATCH_MAYBE_SENT") == "1":
+        print(json.dumps({"ok": False, "code": 14, "conv_id": cid, "error": "后台点击发送按钮后输入框未清空，任务可能已发出（MAYBE_SENT），为避免重复发送不再重试"}))
+        sys.exit(14)
+    if cmd == "dispatch" and os.environ.get("FAKE_DISPATCH_INVALID_CONVS"):
+        inv = json.loads(os.environ["FAKE_DISPATCH_INVALID_CONVS"])
+        print(json.dumps({"ok": False, "code": 13, "dispatch_mode": "reuse_failed", "pool_all_busy": False, "invalid_convs": inv, "error": "已登记槽位目录不匹配"}))
+        sys.exit(13)
+    if cmd == "continue-conv" and os.environ.get("FAKE_CONTINUE_MAYBE_SENT") == "1":
+        print(json.dumps({"ok": False, "code": 14, "conv_id": cid, "continued": False, "error": "后台点击发送按钮后输入框未清空，任务可能已发出（MAYBE_SENT），为避免重复发送不再重试"}))
+        sys.exit(14)
     if cmd == "continue-conv" and os.environ.get("FAKE_CONTINUE_FAIL") == "1":
         print(json.dumps({"ok": False, "code": 14, "conv_id": cid, "continued": False, "error": "simulated continue failure"}))
         sys.exit(14)
@@ -136,9 +146,23 @@ if cmd == "batch-poll":
     if os.environ.get("FAKE_DISABLE_BATCH_POLL") == "1":
         print(json.dumps({"ok": False, "code": 2, "error": "batch-poll disabled"}))
         sys.exit(2)
+    bp_to_flag = log_file.with_suffix(".bp_to_once")
+    if os.environ.get("FAKE_BATCH_POLL_TIMEOUT_ONCE") == "1" and not bp_to_flag.exists():
+        bp_to_flag.write_text("1", encoding="utf-8")
+        log({"cmd": "batch-poll", "timeout_once": True})
+        print(json.dumps({"ok": False, "code": 124, "timeout": True, "error": "transient timeout"}))
+        sys.exit(124)
     cids = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--conv-id"]
     log({"cmd": "batch-poll", "conv_ids": cids})
-    busy = os.environ.get("FAKE_HOLD_DISPATCH") == "1"
+    seq_raw = os.environ.get("FAKE_POLL_IN_PROGRESS_SEQ", "")
+    if seq_raw:
+        seq_list = json.loads(seq_raw)
+        cnt_f = log_file.with_suffix(".bp_seq_idx")
+        idx = int(cnt_f.read_text(encoding="utf-8").strip()) if cnt_f.exists() else 0
+        busy = bool(seq_list[min(idx, len(seq_list) - 1)])
+        cnt_f.write_text(str(idx + 1), encoding="utf-8")
+    else:
+        busy = os.environ.get("FAKE_HOLD_DISPATCH") == "1"
     bmap = {
         c: {"conv_found": True, "in_progress": busy, "needs_attention": False, "sidebar_busy": busy, "has_stop_button": busy, "backup_skipped": False}
         for c in cids
@@ -154,7 +178,9 @@ if cmd == "conv-status":
 
 if cmd == "poll-tick":
     cid = arg_val("--conv-id")
-    print(json.dumps({"ok": True, "code": 0, "conv_id": cid, "conv_found": True, "in_progress": True, "needs_attention": False}))
+    busy = os.environ.get("FAKE_FINAL_POLL_TICK_BUSY", "1") == "1"
+    log({"cmd": "poll-tick", "conv_id": cid, "in_progress": busy})
+    print(json.dumps({"ok": True, "code": 0, "gemini_running": True, "conv_id": cid, "conv_found": True, "in_progress": busy, "needs_attention": False}))
     sys.exit(0)
 
 if cmd == "connect-folder":
@@ -1526,6 +1552,351 @@ print(json.dumps({"ok": True, "code": 0, "oneshot": True}))
         for name in tool_names:
             self.assertIn(name, ref_doc, f"docs/reference.md 缺少 MCP 工具 {name}")
             self.assertIn(f'"{name}"', ci_doc, f"ci.yml 缺少 MCP 工具 {name}")
+
+    def test_ax_busy_pool_status_health_resolve_mount_under_half_sec(self):
+        """AXWorker 忙碌时，pool_status(include_health+dir) / health / resolve_mount 均在 <0.5s 内返回。"""
+        import threading
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        c1 = "sidebar.conversation.c_fast_01"
+        self._write_pool({
+            c1: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_DISPATCH_DELAY")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_DISPATCH_DELAY"] = "1.5"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            sub_holder = {}
+            t = threading.Thread(target=lambda: sub_holder.update(daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Slow AX"})))
+            t.start()
+            for _ in range(50):
+                if daemon.ax.is_busy():
+                    break
+                time.sleep(0.02)
+            self.assertTrue(daemon.ax.is_busy(), "AXWorker 未进入忙碌状态")
+
+            t0 = time.monotonic()
+            ps = daemon.handle_rpc("pool_status", {"include_health": True, "dir": str(self.proj_app)})
+            hl = daemon.handle_rpc("health", {})
+            rm = daemon.handle_rpc("resolve_mount", {"dir": str(self.proj_app)})
+            elapsed = time.monotonic() - t0
+
+            self.assertTrue(ps["ok"] and isinstance(ps.get("health"), dict) and isinstance(ps.get("resolve_mount"), dict), ps)
+            self.assertTrue(hl["ok"] and rm["ok"])
+            self.assertLess(elapsed, 0.5, f"AX 忙碌时非 UI 查询总耗时 {elapsed:.3f}s >= 0.5s")
+            t.join(timeout=5.0)
+            self.assertTrue(sub_holder.get("ok"), sub_holder)
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_queue_backoff_no_spin_and_slot_release_wakes_immediately(self):
+        """队列退避不空转（2.2s 内最多重试 <=2 次），释槽后立即唤醒派发 (<0.6s)。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid = "sidebar.conversation.c_backoff_01"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HOLD_DISPATCH", "FAKE_DISPATCH_DELAY")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_HOLD_DISPATCH"] = "1"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            s1 = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Hold slot", "no_reserve": True})
+            self.assertEqual(s1["status"], "running", s1)
+
+            dispatch_attempts = []
+            orig_try = daemon._try_dispatch_record
+
+            def spy_try(rec, lock_timeout_sec=10.0):
+                res = orig_try(rec, lock_timeout_sec=lock_timeout_sec)
+                if rec.brief_text == "Queued backoff":
+                    dispatch_attempts.append((time.monotonic(), res[0], res[3].get("queue_reason")))
+                return res
+
+            daemon._try_dispatch_record = spy_try
+            s2 = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Queued backoff", "no_reserve": True, "queue_if_busy": True})
+            self.assertEqual(s2["status"], "queued", s2)
+            rec2 = daemon._tasks[s2["task_id"]]
+            self.assertGreaterEqual(rec2.retry_backoff_sec, 1.5)
+
+            time.sleep(2.2)
+            # 1 initial submit attempt + at most 1 backoff retry in 2.2s (no 1s spin storm)
+            self.assertLessEqual(len(dispatch_attempts), 2, f"队列空转过多: {dispatch_attempts}")
+
+            os.environ["FAKE_HOLD_DISPATCH"] = "0"
+            t_rel = time.monotonic()
+            daemon.handle_rpc("cancel_task", {"task_id": s1["task_id"]})
+            deadline = time.monotonic() + 1.5
+            while rec2.status == "queued" and time.monotonic() < deadline:
+                time.sleep(0.02)
+            wake_sec = time.monotonic() - t_rel
+            self.assertNotEqual(rec2.status, "queued", "释槽后未唤醒排队任务")
+            self.assertLess(wake_sec, 0.6, f"释槽后唤醒过慢: {wake_sec:.3f}s")
+            w2 = daemon.handle_rpc("wait_task", {"task_id": s2["task_id"], "max_wait_sec": 5.0})
+            self.assertTrue(w2["done"], w2)
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_clean_repo_task_dir_relocates_when_effective_mount_narrows(self):
+        """当父目录与子目录同时已连接，且 conv_id 挂载在子目录时，task_dir 必须重定位到子目录 .gemini-task 下且 prompt 不含 ../。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid_child = "sidebar.conversation.c_child_01"
+        self._write_pool({
+            cid_child: {"mount_dir": str(self.proj_app.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev), str(self.proj_app)])
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            # 1) Explicit conv_id mounted at child while resolve_mount could pick parent/child
+            s1 = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Child slot test", "conv_id": cid_child, "clean_repo": True})
+            self.assertTrue(s1["ok"], s1)
+            w1 = daemon.handle_rpc("wait_task", {"task_id": s1["task_id"], "max_wait_sec": 5.0})
+            self.assertEqual(w1["status"], "done", w1)
+            self.assertTrue(w1["result_path"].startswith(str(self.proj_app.resolve())), w1)
+
+            # 2) Direct _ensure_task_dir_under_mount relocation from parent .geminidock-tasks to child .gemini-task
+            old_dir = self.parent_dev / ".geminidock-tasks" / "t_reloc"
+            old_dir.mkdir(parents=True, exist_ok=True)
+            (old_dir / "brief.md").write_text("reloc brief", encoding="utf-8")
+            rec = geminidockd.TaskRecord(
+                "t_reloc", self.proj_app, str(self.parent_dev.resolve()),
+                old_dir, old_dir / "brief.md", old_dir / "result.md",
+                cid_child, "default", 5.0, True, self.state_dir / "tasks" / "t_reloc-daemon.json",
+            )
+            daemon._ensure_task_dir_under_mount(rec, str(self.proj_app.resolve()))
+            self.assertTrue(os.path.realpath(str(rec.task_dir)).startswith(os.path.realpath(str(self.proj_app))), rec.task_dir)
+            self.assertTrue((rec.task_dir / "brief.md").is_file())
+            self.assertFalse(old_dir.exists())
+            prompt = daemon._build_prompt(rec.project_dir, str(self.proj_app.resolve()), rec.task_dir, followup=False)
+            self.assertNotIn("../", prompt)
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_daemon_in_progress_resets_no_progress_continues_and_final_verify_before_exit_16(self):
+        """in_progress=True 重置 no_progress_continues；达到续跑上限前做最终实时复核，仍在运行则不误判 exit 16。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid = "sidebar.conversation.c_ip_reset"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HOLD_DISPATCH", "FAKE_FINAL_POLL_TICK_BUSY", "GEMINI_DOCK_IDLE_CONTINUE_SEC", "GEMINI_DOCK_POLL_TICK_SEC")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_HOLD_DISPATCH"] = "1"
+        os.environ["FAKE_FINAL_POLL_TICK_BUSY"] = "1"
+        os.environ["GEMINI_DOCK_IDLE_CONTINUE_SEC"] = "0.1"
+        os.environ["GEMINI_DOCK_POLL_TICK_SEC"] = "0.1"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            sub = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Long thinking"})
+            self.assertTrue(sub["ok"], sub)
+            rec = daemon._tasks[sub["task_id"]]
+            rec.no_progress_continues = 1
+            daemon._process_poll_result(rec, {"conv_found": True, "in_progress": True, "needs_attention": False}, time.time(), 0.1, 300.0)
+            self.assertEqual(rec.no_progress_continues, 0)
+
+            rec.no_progress_continues = geminidockd.MAX_CONTINUE_COUNT
+            base_t = time.time() + 1.0
+            rec.last_activity_ts = base_t
+            rec.last_result_growth_ts = base_t
+            rec.last_continue_attempt_ts = base_t
+            daemon._process_poll_result(rec, {"conv_found": True, "in_progress": False, "needs_attention": False}, base_t + 10.0, 0.1, 300.0)
+            self.assertEqual(rec.status, "running", "最终实时复核为 in_progress 时不应误判 exit 16")
+            self.assertEqual(rec.no_progress_continues, 0)
+            daemon.handle_rpc("cancel_task", {"task_id": sub["task_id"]})
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_daemon_failed_or_mount_mismatch_slots_do_not_trap_queue_and_stay_disqualified(self):
+        """池内只有 failed/mount_mismatch 槽位时，不卡死在 queued(pool_busy)，且 invalid_convs 标记 mount_mismatch 永久不自愈。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid = "sidebar.conversation.c_mm_01"
+        self._write_pool({
+            cid: {
+                "mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "",
+                "turns": 1, "last_used_ts": 1.0, "last_done": False, "last_outcome": "mount_mismatch",
+            },
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_DISPATCH_INVALID_CONVS")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_DISPATCH_INVALID_CONVS"] = json.dumps([cid])
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            with daemon._locked_pool() as pool:
+                self.assertFalse(daemon._reap_dead_leases_unlocked(pool))
+                self.assertEqual(pool["conversations"][cid]["last_outcome"], "mount_mismatch")
+                _, pref, _ = daemon._select_candidates(pool, str(self.proj_app), str(self.parent_dev.resolve()), [str(self.parent_dev)])
+                self.assertEqual(pref, [])
+
+            sub = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Should fail fast not queue", "queue_if_busy": True})
+            self.assertFalse(sub["ok"], sub)
+            self.assertNotEqual(sub.get("status"), "queued")
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_daemon_maybe_sent_never_retries_dispatch_or_increments_continue_fails(self):
+        """daemon 遇到 MAYBE_SENT 时不重派也不累计 continue_send_fails。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid = "sidebar.conversation.c_ms_01"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_DISPATCH_MAYBE_SENT", "FAKE_CONTINUE_MAYBE_SENT", "FAKE_HOLD_DISPATCH")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_DISPATCH_MAYBE_SENT"] = "1"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            sub = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Maybe sent dispatch"})
+            self.assertFalse(sub["ok"], sub)
+            self.assertIn("MAYBE_SENT", sub["error"])
+            logs = [json.loads(ln) for ln in self.log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len([x for x in logs if x.get("cmd") == "dispatch"]), 1)
+
+            os.environ.pop("FAKE_DISPATCH_MAYBE_SENT", None)
+            os.environ["FAKE_HOLD_DISPATCH"] = "1"
+            os.environ["FAKE_CONTINUE_MAYBE_SENT"] = "1"
+            sub2 = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Maybe sent continue"})
+            self.assertTrue(sub2["ok"], sub2)
+            rec2 = daemon._tasks[sub2["task_id"]]
+            base_t2 = time.time() + 1.0
+            rec2.last_activity_ts = base_t2
+            rec2.last_result_growth_ts = base_t2
+            rec2.last_continue_attempt_ts = base_t2
+            daemon._process_poll_result(rec2, {"conv_found": True, "in_progress": False, "needs_attention": False}, base_t2 + 10.0, 0.1, 300.0)
+            self.assertEqual(rec2.continue_send_fails, 0)
+            self.assertEqual(rec2.continue_count, 1)
+            daemon.handle_rpc("cancel_task", {"task_id": sub2["task_id"]})
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_daemon_batch_poll_transient_timeout_keeps_batch_poll_enabled(self):
+        """batch-poll 偶发超时(code=124)不应永久禁用 _batch_poll_supported。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid = "sidebar.conversation.c_bp_to"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HOLD_DISPATCH", "FAKE_BATCH_POLL_TIMEOUT_ONCE", "GEMINI_DOCK_POLL_TICK_SEC")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_HOLD_DISPATCH"] = "1"
+        os.environ["FAKE_BATCH_POLL_TIMEOUT_ONCE"] = "1"
+        os.environ["GEMINI_DOCK_POLL_TICK_SEC"] = "0.15"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            sub = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Timeout once"})
+            self.assertTrue(sub["ok"], sub)
+            time.sleep(0.5)
+            self.assertTrue(daemon.ax._batch_poll_supported)
+            daemon.handle_rpc("cancel_task", {"task_id": sub["task_id"]})
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_mcp_status_task_id_and_dispatch_wait_seconds_and_queued_conv_id(self):
+        """mcp_server.py 支持 status(task_id=...)、dispatch(wait_seconds=...) 及排队任务完成后返回真实 conv_id。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import mcp_server
+        cid = "sidebar.conversation.c_mcp_q"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        env = self._env([self.parent_dev], extra={"FAKE_HOLD_DISPATCH": "1"})
+        old_env = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        mcp_server.STATE_DIR = self.state_dir
+        try:
+            d_res = mcp_server._run_daemon_dispatch(str(self.proj_app), "Hold in bg", 5.0, wait_seconds=0.3)
+            self.assertFalse(d_res.get("isError"), d_res)
+            d_obj = json.loads(d_res["content"][0]["text"])
+            self.assertEqual(d_obj["status"], "running", d_obj)
+            tid = d_obj["task_id"]
+
+            st_res = mcp_server._run_status(task_id=tid)
+            self.assertFalse(st_res.get("isError"), st_res)
+            st_obj = json.loads(st_res["content"][0]["text"])
+            self.assertEqual(st_obj["task_id"], tid)
+            self.assertEqual(st_obj["conv_id"], cid)
+
+            mcp_server.DaemonClient(self.state_dir).call("cancel_task", {"task_id": tid}, timeout_sec=5.0)
+        finally:
+            try:
+                mcp_server.DaemonClient(self.state_dir).call("shutdown", {}, timeout_sec=2.0, auto_start=False)
+            except Exception:
+                pass
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
 
 
 if __name__ == "__main__":

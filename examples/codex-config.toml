@@ -3,3 +3,4 @@
 command = "/opt/homebrew/bin/python3"
 args = ["/Users/<YOUR_USERNAME>/.local/share/geminidock/mcp_server.py"]
 env = { PATH = "/opt/homebrew/bin:/usr/local/bin:/Users/<YOUR_USERNAME>/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" }
+tool_timeout_sec = 3600

@@ -55,7 +55,7 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-SERVER_INFO = {"name": "gemini-app", "version": "2.3.0"}
+SERVER_INFO = {"name": "gemini-app", "version": "2.3.1"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
@@ -69,6 +69,7 @@ TOOLS = [
                 "brief_text": {"type": "string", "description": "任务书正文内容（首行含 [重]/[方案] 且未传 model 时自动切最强模型）"},
                 "conv_id": {"type": "string", "description": "可选：已有会话 ID（支持 c_xxx 短格式或 sidebar.conversation.c_xxx 全格式，传入则在同一对话追问）", "default": ""},
                 "timeout": {"type": "number", "description": "任务总超时时间（分钟），默认 15", "default": 15},
+                "timeout_min": {"type": "number", "description": "timeout 的分钟别名"},
                 "mode": {"type": "string", "description": "default（可编辑）或 plan（只读规划/审查）", "default": "default"},
                 "clean_repo": {"type": "boolean", "description": "父目录挂载时把交接目录放到父挂载根 .geminidock-tasks 避免污染 Git 仓，默认 true", "default": True},
                 "no_reserve": {"type": "boolean", "description": "一次性任务设为 true，完成后立即释放槽位回池，不保留 5 分钟", "default": False},
@@ -193,6 +194,7 @@ TOOLS = [
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "brief_text": {"type": "string", "description": "任务书正文内容"},
                 "timeout": {"type": "number", "description": "超时时间（分钟），默认 15", "default": 15},
+                "timeout_min": {"type": "number", "description": "timeout 的分钟别名"},
                 "mode": {"type": "string", "description": "default 或 plan（只读）", "default": "default"},
                 "clean_repo": {"type": "boolean", "description": "父目录挂载时避免污染目标 Git 仓，默认 true", "default": True},
                 "no_reserve": {"type": "boolean", "description": "完成后立即释槽", "default": False},
@@ -200,6 +202,8 @@ TOOLS = [
                 "queue_if_busy": {"type": "boolean", "description": "槽位忙时是否自动排队等待释槽", "default": True},
                 "priority": {"type": "integer", "description": "队列调度优先级（1-10，默认 5）", "default": 5},
                 "serialize_repo_writes": {"type": "boolean", "description": "同项目目录写任务自动串行", "default": True},
+                "background": {"type": "boolean", "description": "设为 true 时立即返回 task_id，不阻塞等待完成", "default": False},
+                "wait_seconds": {"type": "number", "description": "可选：最多等待秒数，超时不杀进程直接返回 running 状态与 task_id"},
             },
             "required": ["dir", "brief_text"],
         },
@@ -214,12 +218,15 @@ TOOLS = [
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "text": {"type": "string", "description": "追问内容"},
                 "timeout": {"type": "number", "description": "超时时间（分钟），默认 15", "default": 15},
+                "timeout_min": {"type": "number", "description": "timeout 的分钟别名"},
                 "clean_repo": {"type": "boolean", "description": "父目录挂载时避免污染目标 Git 仓，默认 true", "default": True},
                 "no_reserve": {"type": "boolean", "description": "完成后立即释槽", "default": False},
                 "model": {"type": "string", "description": "可选：目标模型档位", "default": ""},
                 "queue_if_busy": {"type": "boolean", "description": "槽位忙时是否自动排队等待释槽", "default": True},
                 "priority": {"type": "integer", "description": "队列调度优先级（1-10，默认 5）", "default": 5},
                 "serialize_repo_writes": {"type": "boolean", "description": "同项目目录写任务自动串行", "default": True},
+                "background": {"type": "boolean", "description": "设为 true 时立即返回 task_id，不阻塞等待完成", "default": False},
+                "wait_seconds": {"type": "number", "description": "可选：最多等待秒数，超时不杀进程直接返回 running 状态与 task_id"},
             },
             "required": ["conv_id", "dir", "text"],
         },
@@ -231,6 +238,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "all": {"type": "boolean", "description": "是否包含全部历史任务", "default": False},
+                "task_id": {"type": "string", "description": "可选：按 task_id 查询单个任务结构化状态与最新 result.md", "default": ""},
             },
         },
     },
@@ -252,7 +260,7 @@ def _find_conv_id_for_result(result_path: str) -> str:
     tasks_dir = STATE_DIR / "tasks"
     if not tasks_dir.is_dir():
         return ""
-    for path in sorted(tasks_dir.glob("*.json"), key=_safe_mtime, reverse=True):
+    for path in sorted(tasks_dir.glob("*.json"), key=_safe_mtime, reverse=True)[:40]:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if data.get("result_path") == result_path and data.get("conv_id"):
@@ -317,6 +325,8 @@ def _run_daemon_dispatch(
     priority: int = 5,
     serialize_repo_writes: bool = True,
     progress_token: Any = None,
+    background: bool = False,
+    wait_seconds: float | None = None,
 ) -> dict[str, Any]:
     if not _use_daemon():
         return _run_dispatch_cli(project_dir, brief_text, timeout, conv_id=conv_id)
@@ -342,6 +352,55 @@ def _run_daemon_dispatch(
         return _json_result({"ok": False, "error": sub.get("error"), "code": sub.get("code")}, is_error=True)
 
     task_id = str(sub["task_id"])
+    if background:
+        return _json_result({
+            "ok": True,
+            "task_id": task_id,
+            "conv_id": sub.get("conv_id") or "",
+            "status": sub.get("status") or "running",
+            "result_path": sub.get("result_path") or "",
+            "mount_dir": sub.get("mount_dir") or "",
+            "queue_position": sub.get("queue_position"),
+            "queue_reason": sub.get("queue_reason"),
+        })
+
+    if wait_seconds is not None and float(wait_seconds) > 0:
+        w_res = client.call(
+            "wait_task",
+            {"task_id": task_id, "wait_mode": "until_done", "max_wait_sec": float(wait_seconds)},
+            timeout_sec=float(wait_seconds) + 15.0,
+        )
+        if not w_res.get("done"):
+            return _json_result({
+                "ok": True,
+                "task_id": task_id,
+                "conv_id": w_res.get("conv_id") or sub.get("conv_id") or "",
+                "status": w_res.get("status") or sub.get("status") or "running",
+                "result_path": w_res.get("result_path") or sub.get("result_path") or "",
+                "elapsed_sec": w_res.get("elapsed_sec"),
+            })
+        if w_res.get("status") == "done":
+            return _json_result({
+                "task_id": task_id,
+                "status": "done",
+                "result_path": w_res.get("result_path") or sub.get("result_path"),
+                "conv_id": w_res.get("conv_id") or sub.get("conv_id"),
+                "dispatch_sec": sub.get("dispatch_sec"),
+                "elapsed_sec": w_res.get("elapsed_sec"),
+                "result": w_res.get("result") or "",
+            })
+        return _json_result(
+            {
+                "ok": False,
+                "task_id": task_id,
+                "conv_id": w_res.get("conv_id") or sub.get("conv_id"),
+                "result_path": w_res.get("result_path") or sub.get("result_path"),
+                "exit_code": w_res.get("exit_code"),
+                "error": w_res.get("error") or "task failed or cancelled",
+            },
+            is_error=True,
+        )
+
     final_ev: dict[str, Any] = {}
     step = 0
 
@@ -366,8 +425,8 @@ def _run_daemon_dispatch(
     if final_ev.get("event") == "done":
         return _json_result({
             "task_id": task_id,
-            "result_path": sub.get("result_path"),
-            "conv_id": sub.get("conv_id"),
+            "result_path": final_ev.get("result_path") or sub.get("result_path"),
+            "conv_id": final_ev.get("conv_id") or sub.get("conv_id"),
             "dispatch_sec": sub.get("dispatch_sec"),
             "elapsed_sec": final_ev.get("elapsed_sec"),
             "result": final_ev.get("result") or "",
@@ -376,8 +435,8 @@ def _run_daemon_dispatch(
         {
             "ok": False,
             "task_id": task_id,
-            "conv_id": sub.get("conv_id"),
-            "result_path": sub.get("result_path"),
+            "conv_id": final_ev.get("conv_id") or sub.get("conv_id"),
+            "result_path": final_ev.get("result_path") or sub.get("result_path"),
             "exit_code": final_ev.get("exit_code"),
             "error": final_ev.get("error") or "task failed or cancelled",
         },
@@ -385,7 +444,23 @@ def _run_daemon_dispatch(
     )
 
 
-def _run_status(show_all: bool = False) -> dict[str, Any]:
+def _run_status(show_all: bool = False, task_id: str = "") -> dict[str, Any]:
+    tid = (task_id or "").strip()
+    if tid and _use_daemon():
+        client = DaemonClient(STATE_DIR)
+        st = client.call("task_status", {"task_id": tid}, timeout_sec=15.0)
+        if not st.get("ok"):
+            return _json_result(st, is_error=True)
+        rp = str(st.get("result_path") or "")
+        if "result" not in st:
+            if rp and Path(rp).is_file():
+                try:
+                    st["result"] = Path(rp).read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    st["result"] = ""
+            else:
+                st["result"] = ""
+        return _json_result(st, is_error=False)
     cmd = [str(CLI_BIN), "status"]
     if show_all:
         cmd.append("--all")
@@ -450,7 +525,7 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                         "dir": args["dir"],
                         "brief_text": args["brief_text"],
                         "conv_id": str(args.get("conv_id") or ""),
-                        "timeout": float(args.get("timeout", 15)),
+                        "timeout": float(args.get("timeout_min") if args.get("timeout_min") is not None else args.get("timeout", 15)),
                         "mode": mode_val,
                         "clean_repo": bool(args.get("clean_repo", True)),
                         "no_reserve": no_res_val,
@@ -515,8 +590,12 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                 res_obj = client.call("cancel_task", {"task_id": args["task_id"]}, timeout_sec=15.0)
                 res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
             elif name == "pool_status":
-                health = client.call("health", {}, timeout_sec=15.0)
-                pool = client.call("pool_status", {}, timeout_sec=15.0)
+                req_dir = str(args.get("dir") or "").strip()
+                rpc_params: dict[str, Any] = {"include_health": True}
+                if req_dir:
+                    rpc_params["dir"] = req_dir
+                pool = client.call("pool_status", rpc_params, timeout_sec=15.0)
+                health = pool.get("health") if isinstance(pool.get("health"), dict) else client.call("health", {}, timeout_sec=15.0)
                 out: dict[str, Any] = {
                     "ok": bool(health.get("ok")),
                     "machine_id": pool.get("machine_id") or health.get("machine_id") or "",
@@ -528,8 +607,12 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                     "queued_count": pool.get("queued_count", health.get("queued_count", 0)),
                     "queue_waiting": pool.get("queue_waiting", health.get("queue_waiting", 0)),
                 }
-                if args.get("dir"):
-                    out["resolve_mount"] = client.call("resolve_mount", {"dir": args["dir"]}, timeout_sec=15.0)
+                if req_dir:
+                    out["resolve_mount"] = (
+                        pool.get("resolve_mount")
+                        if isinstance(pool.get("resolve_mount"), dict)
+                        else client.call("resolve_mount", {"dir": req_dir}, timeout_sec=15.0)
+                    )
                 res = _json_result(out)
             elif name == "prepare_pool":
                 res_obj = client.call(
@@ -555,10 +638,12 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
             elif name == "dispatch":
                 mode_val = str(args.get("mode", "default"))
                 no_res_val = bool(args["no_reserve"]) if "no_reserve" in args else (mode_val == "plan")
+                t_val = float(args.get("timeout_min") if args.get("timeout_min") is not None else args.get("timeout", 15))
+                w_sec = float(args["wait_seconds"]) if args.get("wait_seconds") is not None else None
                 res = _run_daemon_dispatch(
                     args["dir"],
                     args["brief_text"],
-                    float(args.get("timeout", 15)),
+                    t_val,
                     mode=mode_val,
                     clean_repo=bool(args.get("clean_repo", True)),
                     no_reserve=no_res_val,
@@ -567,12 +652,16 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                     priority=int(args.get("priority", 5)),
                     serialize_repo_writes=bool(args.get("serialize_repo_writes", True)),
                     progress_token=progress_token,
+                    background=bool(args.get("background", False)),
+                    wait_seconds=w_sec,
                 )
             elif name == "followup":
+                t_val = float(args.get("timeout_min") if args.get("timeout_min") is not None else args.get("timeout", 15))
+                w_sec = float(args["wait_seconds"]) if args.get("wait_seconds") is not None else None
                 res = _run_daemon_dispatch(
                     args["dir"],
                     args["text"],
-                    float(args.get("timeout", 15)),
+                    t_val,
                     conv_id=args["conv_id"],
                     clean_repo=bool(args.get("clean_repo", True)),
                     no_reserve=bool(args.get("no_reserve", False)),
@@ -581,9 +670,11 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                     priority=int(args.get("priority", 5)),
                     serialize_repo_writes=bool(args.get("serialize_repo_writes", True)),
                     progress_token=progress_token,
+                    background=bool(args.get("background", False)),
+                    wait_seconds=w_sec,
                 )
             elif name == "status":
-                res = _run_status(bool(args.get("all", False)))
+                res = _run_status(bool(args.get("all", False)), task_id=str(args.get("task_id") or ""))
             else:
                 _send_json({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}})
                 return

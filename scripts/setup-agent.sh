@@ -71,10 +71,10 @@ if [[ ! -f "$CMD_RULES_SRC" && -f "$REPO_DIR/templates/command-rules.md" ]]; the
   CMD_RULES_SRC="$REPO_DIR/templates/command-rules.md"
 fi
 
-# 选择最合适的 python3 绝对路径（避免 GUI 应用默认最小 PATH 找不到 Homebrew Python）
+# 选择最合适的 python3 绝对路径（跳过不可执行的旧 Intel python3，避免 GUI 应用默认最小 PATH 找不到 Homebrew Python）
 resolve_python3() {
   for p in "/opt/homebrew/bin/python3" "/usr/local/bin/python3" "$(command -v python3 2>/dev/null || true)" "/usr/bin/python3"; do
-    if [[ -n "$p" && -x "$p" ]]; then
+    if [[ -n "$p" && -x "$p" ]] && "$p" --version >/dev/null 2>&1; then
       echo "$p"
       return 0
     fi
@@ -84,7 +84,11 @@ resolve_python3() {
 }
 
 PYTHON_BIN="$(resolve_python3)"
+PYTHON_DIR="$(dirname "$PYTHON_BIN")"
 MCP_PATH_ENV="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+if [[ ":$MCP_PATH_ENV:" != *":$PYTHON_DIR:"* ]]; then
+  MCP_PATH_ENV="${PYTHON_DIR}:${MCP_PATH_ENV}"
+fi
 
 echo "=== GeminiDock 宿主 Agent 接入 ==="
 echo "Python: $PYTHON_BIN"
@@ -207,6 +211,7 @@ block = (
     f'command = "{py_bin}"\n'
     f'args = ["{srv_path}"]\n'
     f'env = {{ PATH = "{env_path}" }}\n'
+    "tool_timeout_sec = 3600\n"
 )
 
 if cfg_path.is_file():

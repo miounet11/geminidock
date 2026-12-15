@@ -28,7 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from geminidockd import DaemonClient, normalize_conv_id  # noqa: E402
 
 ACP_PROTOCOL_VERSION = 1
-SERVER_VERSION = "2.3.0"
+SERVER_VERSION = "2.3.1"
 
 _STDOUT_LOCK = threading.Lock()
 
@@ -581,6 +581,8 @@ class ACPServer:
 
             def on_event(ev: dict[str, Any]) -> None:
                 nonlocal ttfb_ms, final_ev
+                if ev.get("conv_id"):
+                    sess.conv_id = str(ev["conv_id"])
                 etype = ev.get("event")
                 if etype == "delta":
                     txt = str(ev.get("text") or "")
@@ -638,7 +640,7 @@ class ACPServer:
                     "_meta": {
                         "conv_id": sess.conv_id,
                         "task_id": task_id,
-                        "result_path": sub.get("result_path"),
+                        "result_path": final_ev.get("result_path") or sub.get("result_path"),
                         "dispatch_sec": sub.get("dispatch_sec"),
                         "elapsed_sec": final_ev.get("elapsed_sec"),
                         "model_name": sub.get("model_name") or "",
@@ -665,7 +667,7 @@ class ACPServer:
                 "_meta": {
                     "conv_id": sess.conv_id,
                     "task_id": task_id,
-                    "result_path": sub.get("result_path"),
+                    "result_path": final_ev.get("result_path") or sub.get("result_path"),
                 },
             })
 

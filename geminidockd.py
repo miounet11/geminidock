@@ -44,10 +44,13 @@ PRIORITY_LOW = PRIORITY_DISPATCH
 DEFAULT_RESERVE_SEC = 60.0
 DEFAULT_POLL_FILE_SEC = 0.3
 DEFAULT_POLL_TICK_SEC = 4.0
-DEFAULT_IDLE_CONTINUE_SEC = 15.0
+DEFAULT_IDLE_CONTINUE_SEC = 30.0
 DEFAULT_NEEDS_ATTENTION_SEC = 300.0
 DEFAULT_HELPER_TIMEOUT_SEC = 150.0
 DEFAULT_DISPATCH_TIMEOUT_SEC = 480.0
+DEFAULT_MAX_POOL_BUSY_RETRIES = 3
+DEFAULT_POOL_BUSY_RETRY_WAIT_SECS = 10.0
+DEFAULT_CONV_LOST_SEC = 120.0
 FAILED_SLOT_COOLDOWN_SEC = 180.0
 MAX_CONTINUE_COUNT = 2
 MAX_TOTAL_CONTINUE_COUNT = 12
@@ -89,7 +92,7 @@ def _read_daemon_version() -> str:
                 return v
     except OSError:
         pass
-    return "2.3.0"
+    return "2.3.1"
 
 
 DAEMON_VERSION = _read_daemon_version()
@@ -246,6 +249,17 @@ def _is_path_under(target: str, root: str) -> bool:
     return tc.startswith(prefix)
 
 
+def _is_maybe_sent(resp: Any) -> bool:
+    return isinstance(resp, dict) and "MAYBE_SENT" in str(resp.get("error") or "")
+
+
+def _text_has_done(text: str) -> bool:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    return lines[-1].strip("`*_ \t\r") == "DONE"
+
+
 def _check_result_done(result_path: Path) -> tuple[bool, str]:
     if not result_path.exists() or not result_path.is_file():
         return False, "result.md 尚未生成"
@@ -285,6 +299,7 @@ class AXWorker:
         "self-test-model-match",
         "self-test-machine-filter",
         "self-test-folder-button",
+        "self-test-folder-menu-error",
         "self-test-skip-post-wait-verify",
     })
     _NON_UI_CMDS = _PURE_NON_UI_CMDS | frozenset({"check"})
@@ -494,16 +509,11 @@ class AXWorker:
         cmd = argv[0] if argv else ""
         t0 = time.monotonic()
 
-        # Pure non-UI commands bypass AXWorker queue & ax_ui.lock completely
-        if cmd in self._PURE_NON_UI_CMDS:
-            res = self._run_oneshot_unlocked(argv, timeout_sec)
-            self._record_metric(cmd, (time.monotonic() - t0) * 1000.0, res[0] == 0 and bool(res[1].get("ok")), bool(res[1].get("timeout")), res[0])
-            return res
-
-        # When UI worker is busy, `check` bypasses queue with `--no-ui` for millisecond health probes
-        if cmd == "check" and self.is_busy():
-            chk_argv = argv if "--no-ui" in argv else [*argv, "--no-ui"]
-            res = self._run_oneshot_unlocked(chk_argv, timeout_sec)
+        # Non-UI commands bypass AXWorker queue & dispatch.lock when UI worker is busy;
+        # when idle, they run via warm `serve` for <1ms latency and crash-respawn parity.
+        if cmd in self._NON_UI_CMDS and self.is_busy():
+            call_argv = ([*argv, "--no-ui"] if cmd == "check" and "--no-ui" not in argv else argv)
+            res = self._run_oneshot_unlocked(call_argv, timeout_sec)
             self._record_metric(cmd, (time.monotonic() - t0) * 1000.0, res[0] == 0 and bool(res[1].get("ok")), bool(res[1].get("timeout")), res[0])
             return res
 
@@ -689,6 +699,9 @@ class TaskRecord:
         self.model_switched = False
         self.model_warning = ""
         self.priority = 5
+        self.next_retry_ts = 0.0
+        self.retry_backoff_sec = 0.0
+        self.last_pool_version = -1
         self.serialize_repo_writes = True
         self.allow_folder_menu = False
         self.clean_repo = True
@@ -707,6 +720,9 @@ class TaskRecord:
         self.quality_downgraded = False
         self.conv_title = ""
         self.app_tag = ""
+        self.conv_not_found_since: float | None = None
+        self.external_busy_retries = 0
+        self.gemini_was_running_at_queue = False
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -914,6 +930,21 @@ def _parse_ps_etime_sec(etime_str: str) -> float:
 
 
 def _get_gemini_app_pids() -> list[tuple[int, float]]:
+    fake_pids_file = os.environ.get("GEMINI_APP_RUN_FAKE_PIDS_FILE", "").strip()
+    if fake_pids_file:
+        p = Path(fake_pids_file)
+        if not p.is_file():
+            return []
+        fake_out: list[tuple[int, float]] = []
+        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                fake_out.append((int(s), 60.0))
+            except ValueError:
+                continue
+        return fake_out
     try:
         res = subprocess.run(["ps", "-eo", "pid=,etime=,comm="], capture_output=True, text=True, timeout=5)
         if res.returncode != 0:
@@ -939,8 +970,8 @@ class GeminiDockDaemon:
         self.tasks_dir = state_dir / "tasks"
         self.pool_file = state_dir / "conv_pool.json"
         self.pool_lock_file = state_dir / "pool.lock"
-        self.ax_ui_lock_file = state_dir / "ax_ui.lock"
-        self.lock_file = self.pool_lock_file
+        self.ax_ui_lock_file = state_dir / "dispatch.lock"
+        self.lock_file = self.ax_ui_lock_file
         self.sock_path = state_dir / "daemon.sock"
         self.pid_path = state_dir / "daemon.pid"
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -955,9 +986,12 @@ class GeminiDockDaemon:
         self._poller_started = False
         self._poller_lock = threading.Lock()
         self._queue_cond = threading.Condition()
+        self._pool_version = 0
         self._any_done_cond = threading.Condition()
         self._last_model_info: dict[str, Any] = {}
         self._last_model_ts: float = 0.0
+        self._resolve_mount_cache: dict[str, tuple[str, float, int, dict[str, Any]]] = {}
+        self._check_cache: tuple[str, float, int, dict[str, Any]] | None = None
         self._backup_size_cache: dict[str, tuple[float, float]] = {}
         self._last_maint_ts: float = 0.0
         self.machine_id = resolve_machine_id(self.state_dir)
@@ -1040,7 +1074,7 @@ class GeminiDockDaemon:
                 last_used = float(entry.get("last_used_ts") or 0.0)
                 if (
                     (last_done is False or (last_outcome and last_outcome != "done"))
-                    and last_outcome not in ("needs_attention", "lost", "running")
+                    and last_outcome not in ("needs_attention", "lost", "running", "mount_mismatch")
                     and last_used > 0
                     and (now - last_used) >= cooldown_sec
                 ):
@@ -1173,7 +1207,7 @@ class GeminiDockDaemon:
                     if (
                         allow_cooldown
                         and emount == mcanon
-                        and last_outcome != "needs_attention"
+                        and last_outcome not in ("needs_attention", "lost", "mount_mismatch")
                         and (now - last_used) >= cooldown_sec
                     ):
                         cooldown_idle.append((stale_rank, last_used, int(entry.get("turns") or 0), cid))
@@ -1396,6 +1430,143 @@ class GeminiDockDaemon:
             f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
         )
 
+    def _bump_pool_version(self) -> None:
+        with self._queue_cond:
+            self._pool_version += 1
+            self._queue_cond.notify_all()
+
+    def _cache_enabled(self) -> bool:
+        if os.environ.get("FAKE_HELPER_LOG"):
+            return False
+        if os.environ.get("GEMINI_DOCK_DISABLE_CACHE", "").strip() == "1":
+            return False
+        return True
+
+    def _config_stat_sig(self) -> str:
+        plist_env = os.environ.get("GEMINI_APP_RUN_PLIST", "").strip()
+        plist_p = Path(plist_env).expanduser() if plist_env else (Path.home() / "Library" / "Preferences" / "com.google.GeminiMacOS.plist")
+        ac_env = os.environ.get("GEMINI_APP_RUN_ACCOUNT_CONFIG", "").strip()
+        if ac_env:
+            ac_p: Path | None = Path(ac_env).expanduser()
+        elif plist_env:
+            ac_p = None
+        else:
+            ac_p = Path.home() / "Library" / "Application Support" / "com.google.GeminiMacOS" / "account_config"
+        parts: list[str] = []
+        for p in (plist_p, ac_p):
+            if p is None:
+                parts.append("none")
+                continue
+            try:
+                st = p.stat()
+                parts.append(f"{st.st_ino}:{st.st_size}:{st.st_mtime_ns}")
+            except OSError:
+                parts.append("missing")
+        return "|".join(parts)
+
+    def _resolve_mount_cached(self, target: str) -> tuple[int, dict[str, Any]]:
+        canon = os.path.realpath(os.path.expanduser(target))
+        if self._cache_enabled():
+            sig = self._config_stat_sig()
+            now_m = time.monotonic()
+            cached = self._resolve_mount_cache.get(canon)
+            if cached is not None and cached[0] == sig and (now_m - cached[1]) < 10.0:
+                return cached[2], dict(cached[3])
+        code, res = self.ax.call(["resolve-mount", "--dir", target], priority=PRIORITY_URGENT, timeout_sec=15.0)
+        if self._cache_enabled() and code == 0 and isinstance(res, dict) and res.get("ok"):
+            self._resolve_mount_cache[canon] = (self._config_stat_sig(), time.monotonic(), code, dict(res))
+        return code, res
+
+    def _check_cached(self) -> tuple[int, dict[str, Any]]:
+        if self._cache_enabled():
+            sig = self._config_stat_sig()
+            now_m = time.monotonic()
+            cached = self._check_cache
+            if cached is not None and cached[0] == sig and (now_m - cached[1]) < 2.0:
+                return cached[2], dict(cached[3])
+        code, chk = self.ax.call(["check"], priority=PRIORITY_URGENT, timeout_sec=15.0)
+        if self._cache_enabled() and code == 0 and isinstance(chk, dict) and chk.get("ok"):
+            self._check_cache = (self._config_stat_sig(), time.monotonic(), code, dict(chk))
+        return code, chk
+
+    def _build_health_dict(self, pool_snap: dict[str, Any] | None = None) -> dict[str, Any]:
+        code, chk = self._check_cached()
+        if pool_snap is None:
+            with self._locked_pool() as pool:
+                if self._reap_dead_leases_unlocked(pool):
+                    self._save_pool_unlocked(pool)
+                convs = pool.get("conversations", {})
+                idle_cnt = sum(1 for e in convs.values() if isinstance(e, dict) and e.get("status") != "busy")
+                busy_cnt = sum(1 for e in convs.values() if isinstance(e, dict) and e.get("status") == "busy")
+                pool_sum = self._pool_summary(pool)
+                total_cnt = len(convs)
+        else:
+            convs = pool_snap.get("conversations", {})
+            idle_cnt = sum(1 for e in convs.values() if isinstance(e, dict) and e.get("status") != "busy")
+            busy_cnt = sum(1 for e in convs.values() if isinstance(e, dict) and e.get("status") == "busy")
+            pool_sum = self._pool_summary(pool_snap)
+            total_cnt = len(convs)
+
+        active_detail = self._active_tasks_detail()
+        active = [t["task_id"] for t in active_detail]
+        cur_model: dict[str, Any] = dict(self._last_model_info) if self._last_model_info else {}
+        model_ttl = 5.0 if self._cache_enabled() else 0.0
+        if (
+            code == 0
+            and chk.get("ok")
+            and not chk.get("screen_locked")
+            and not self.ax.is_busy()
+            and (not cur_model or (time.time() - self._last_model_ts) > model_ttl)
+        ):
+            m_code, m_res = self.ax.call(["read-model"], priority=PRIORITY_URGENT, timeout_sec=3.0)
+            if m_code == 0 and isinstance(m_res, dict) and m_res.get("model_readable"):
+                cur_model = {
+                    "model_name": m_res.get("model_name") or "",
+                    "model_tier": m_res.get("model_tier") or "",
+                }
+                self._last_model_info = dict(cur_model)
+                self._last_model_ts = time.time()
+        queued_detail = self._queued_tasks_detail()
+        return {
+            "ok": code == 0 and bool(chk.get("ok")),
+            "code": code,
+            "pid": os.getpid(),
+            "version": DAEMON_VERSION,
+            "helper_serve_alive": self.ax.is_serve_alive(),
+            "gemini_running": bool(chk.get("gemini_running")),
+            "trusted": bool(chk.get("trusted")),
+            "screen_locked": bool(chk.get("screen_locked")),
+            "connected_folders": chk.get("connected_folders") or [],
+            "active_user_alias": chk.get("active_user_alias") or "",
+            "machine_id": self.machine_id,
+            "foreign_device": bool(chk.get("foreign_device", False)),
+            "pool": {"total": total_cnt, "idle": idle_cnt, "busy": busy_cnt},
+            "pool_summary": pool_sum,
+            "active_tasks": active,
+            "active_tasks_detail": active_detail,
+            "queued_tasks_detail": queued_detail,
+            "queued_count": len(queued_detail),
+            "queue_waiting": self.ax.waiting_count(),
+            "ax_avg_ms": self.ax.avg_ms(),
+            "current_model": cur_model,
+            "error": chk.get("error"),
+        }
+
+    def _prune_finished_tasks(self, max_terminal: int = 200) -> int:
+        with self._tasks_lock:
+            terminal = [
+                (rec.finished_ts or rec.started_ts, tid)
+                for tid, rec in self._tasks.items()
+                if rec.status in ("done", "failed", "cancelled", "timeout")
+            ]
+            if len(terminal) <= max_terminal:
+                return 0
+            terminal.sort()
+            to_drop = len(terminal) - max_terminal
+            for _, tid in terminal[:to_drop]:
+                self._tasks.pop(tid, None)
+            return to_drop
+
     def _release_lease(self, conv_id: str, task_id: str, last_done: bool, last_outcome: str, no_reserve: bool) -> None:
         if not conv_id:
             return
@@ -1416,8 +1587,67 @@ class GeminiDockDaemon:
                     entry["reserved_until"] = (now + reserve_sec) if reserve_sec > 0 else 0.0
                 self._prune_idle_pool_entries_unlocked(pool)
                 self._save_pool_unlocked(pool)
-        with self._queue_cond:
-            self._queue_cond.notify_all()
+        self._bump_pool_version()
+
+    def _mark_slots_mount_mismatch(self, conv_ids: list[str]) -> None:
+        cleaned = [str(c).strip() for c in conv_ids if str(c).strip()]
+        if not cleaned:
+            return
+        changed = False
+        with self._locked_pool() as pool:
+            convs = pool.get("conversations", {})
+            for cid in cleaned:
+                entry = convs.get(cid)
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("status") == "busy" and _pid_alive(int(entry.get("busy_pid") or 0)):
+                    continue
+                entry["status"] = "idle"
+                entry["busy_pid"] = 0
+                entry["task_id"] = ""
+                entry["reserved_until"] = 0.0
+                entry["last_done"] = False
+                entry["last_outcome"] = "mount_mismatch"
+                changed = True
+            if changed:
+                self._save_pool_unlocked(pool)
+        if changed:
+            self._bump_pool_version()
+
+    def _ensure_task_dir_under_mount(self, rec: TaskRecord, effective_mount: str) -> None:
+        mount_canon = os.path.realpath(effective_mount) if effective_mount else os.path.realpath(str(rec.project_dir))
+        if _is_path_under(str(rec.task_dir), mount_canon):
+            return
+        new_root = Path(os.path.realpath(str(rec.project_dir))) / ".gemini-task"
+        if rec.clean_repo:
+            _ensure_git_info_exclude(rec.project_dir, ".gemini-task/")
+        new_root.mkdir(parents=True, exist_ok=True)
+        cand = rec.task_id
+        idx = 1
+        while True:
+            new_dir = new_root / cand
+            try:
+                new_dir.mkdir(parents=False, exist_ok=False)
+                break
+            except FileExistsError:
+                cand = f"{rec.task_id}-{idx:02d}"
+                idx += 1
+        new_brief = new_dir / "brief.md"
+        new_result = new_dir / "result.md"
+        try:
+            if rec.brief_path.is_file():
+                shutil.copy2(rec.brief_path, new_brief)
+        except OSError:
+            pass
+        old_dir = rec.task_dir
+        if old_dir.is_dir() and not (old_dir / "result.md").exists():
+            shutil.rmtree(old_dir, ignore_errors=True)
+        with rec._cond:
+            rec.task_dir = new_dir
+            rec.brief_path = new_brief
+            rec.result_path = new_result
+            rec.mount_dir = mount_canon
+        self._save_task_state(rec)
 
     def _save_task_state(self, rec: TaskRecord) -> None:
         try:
@@ -1429,6 +1659,7 @@ class GeminiDockDaemon:
 
     def _on_task_finished(self, rec: TaskRecord) -> None:
         self._save_task_state(rec)
+        self._prune_finished_tasks()
         with self._any_done_cond:
             self._any_done_cond.notify_all()
 
@@ -1580,63 +1811,13 @@ class GeminiDockDaemon:
             }
 
         if method == "health":
-            code, chk = self.ax.call(["check"], priority=PRIORITY_URGENT, timeout_sec=15.0)
-            with self._locked_pool() as pool:
-                if self._reap_dead_leases_unlocked(pool):
-                    self._save_pool_unlocked(pool)
-                convs = pool.get("conversations", {})
-                idle_cnt = sum(1 for e in convs.values() if isinstance(e, dict) and e.get("status") != "busy")
-                busy_cnt = sum(1 for e in convs.values() if isinstance(e, dict) and e.get("status") == "busy")
-                pool_sum = self._pool_summary(pool)
-            active_detail = self._active_tasks_detail()
-            active = [t["task_id"] for t in active_detail]
-            cur_model: dict[str, Any] = dict(self._last_model_info) if self._last_model_info else {}
-            if (
-                code == 0
-                and chk.get("ok")
-                and not chk.get("screen_locked")
-                and not self.ax.is_busy()
-                and (not cur_model or (time.time() - self._last_model_ts) > 10.0)
-            ):
-                m_code, m_res = self.ax.call(["read-model"], priority=PRIORITY_URGENT, timeout_sec=3.0)
-                if m_code == 0 and isinstance(m_res, dict) and m_res.get("model_readable"):
-                    cur_model = {
-                        "model_name": m_res.get("model_name") or "",
-                        "model_tier": m_res.get("model_tier") or "",
-                    }
-                    self._last_model_info = dict(cur_model)
-                    self._last_model_ts = time.time()
-            queued_detail = self._queued_tasks_detail()
-            return {
-                "ok": code == 0 and bool(chk.get("ok")),
-                "code": code,
-                "pid": os.getpid(),
-                "version": DAEMON_VERSION,
-                "helper_serve_alive": self.ax.is_serve_alive(),
-                "gemini_running": bool(chk.get("gemini_running")),
-                "trusted": bool(chk.get("trusted")),
-                "screen_locked": bool(chk.get("screen_locked")),
-                "connected_folders": chk.get("connected_folders") or [],
-                "active_user_alias": chk.get("active_user_alias") or "",
-                "machine_id": self.machine_id,
-                "foreign_device": bool(chk.get("foreign_device", False)),
-                "pool": {"total": len(convs), "idle": idle_cnt, "busy": busy_cnt},
-                "pool_summary": pool_sum,
-                "active_tasks": active,
-                "active_tasks_detail": active_detail,
-                "queued_tasks_detail": queued_detail,
-                "queued_count": len(queued_detail),
-                "queue_waiting": self.ax.waiting_count(),
-                "ax_avg_ms": self.ax.avg_ms(),
-                "current_model": cur_model,
-                "error": chk.get("error"),
-            }
+            return self._build_health_dict()
 
         if method == "resolve_mount":
             target = str(params.get("dir") or "")
             if not target:
                 return {"ok": False, "code": 2, "error": "dir is required"}
-            code, res = self.ax.call(["resolve-mount", "--dir", target], priority=PRIORITY_URGENT, timeout_sec=15.0)
+            _code, res = self._resolve_mount_cached(target)
             return res
 
         if method == "read_model":
@@ -1667,6 +1848,8 @@ class GeminiDockDaemon:
             return res
 
         if method == "pool_status":
+            include_health = bool(params.get("include_health", False))
+            req_dir = str(params.get("dir") or "").strip()
             with self._locked_pool() as pool:
                 if self._reap_dead_leases_unlocked(pool):
                     self._save_pool_unlocked(pool)
@@ -1683,8 +1866,9 @@ class GeminiDockDaemon:
                         convs[cid] = ecopy
                     else:
                         convs[cid] = entry
+                pool_copy = {"conversations": raw_convs}
             queued_detail = self._queued_tasks_detail()
-            return {
+            out: dict[str, Any] = {
                 "ok": True,
                 "machine_id": self.machine_id,
                 "conversations": convs,
@@ -1694,6 +1878,14 @@ class GeminiDockDaemon:
                 "queued_count": len(queued_detail),
                 "queue_waiting": self.ax.waiting_count(),
             }
+            if include_health:
+                health_dict = self._build_health_dict(pool_snap=pool_copy)
+                out["health"] = health_dict
+                out["ok"] = bool(health_dict.get("ok"))
+            if req_dir:
+                _rm_code, rm_res = self._resolve_mount_cached(req_dir)
+                out["resolve_mount"] = rm_res
+            return out
 
         if method == "release_slot":
             raw_cid = str(params.get("conv_id") or "").strip()
@@ -1724,8 +1916,7 @@ class GeminiDockDaemon:
                     if released_ids:
                         self._save_pool_unlocked(pool)
                 if released_ids:
-                    with self._queue_cond:
-                        self._queue_cond.notify_all()
+                    self._bump_pool_version()
                 return {"ok": True, "conv_id": raw_cid, "released_count": len(released_ids), "released_ids": released_ids}
 
             cid = normalize_conv_id(raw_cid)
@@ -1742,8 +1933,7 @@ class GeminiDockDaemon:
                     self._save_pool_unlocked(pool)
                     released = True
             if released:
-                with self._queue_cond:
-                    self._queue_cond.notify_all()
+                self._bump_pool_version()
             return {"ok": released, "conv_id": cid}
 
         if method == "prepare_pool":
@@ -1783,6 +1973,17 @@ class GeminiDockDaemon:
                     return {"ok": False, "code": code or 13, "created": created, "rotated_ids": rotated_ids, "error": data.get("error") or "prepare-pool failed"}
                 cid = str(data.get("conv_id") or "")
                 mdir = os.path.realpath(str(data.get("mount_dir") or target_dir))
+                slot_idle_ready = data.get("slot_idle_ready")
+                if cid and slot_idle_ready is False:
+                    deadline_idle = time.monotonic() + 15.0
+                    while time.monotonic() < deadline_idle:
+                        chk_c, chk_d = self.ax.call(["conv-status", "--conv-id", cid], priority=PRIORITY_POLL, timeout_sec=10.0)
+                        if chk_c == 0 and chk_d.get("ok") and chk_d.get("conv_found"):
+                            if not chk_d.get("in_progress") and not chk_d.get("needs_attention"):
+                                break
+                        else:
+                            break
+                        time.sleep(0.5)
                 slot_title = ""
                 if cid:
                     with self._locked_pool() as pool:
@@ -1807,8 +2008,7 @@ class GeminiDockDaemon:
                     if slot_title:
                         self.ax.call(["rename-conv", "--conv-id", cid, "--title", slot_title], priority=PRIORITY_POLL, timeout_sec=10.0)
                 created.append({"conv_id": cid, "mount_dir": mdir, "machine_id": self.machine_id, "title": slot_title})
-            with self._queue_cond:
-                self._queue_cond.notify_all()
+            self._bump_pool_version()
             return {"ok": True, "created": created, "rotated_ids": rotated_ids, "machine_id": self.machine_id}
 
         if method == "submit_task":
@@ -1896,8 +2096,9 @@ class GeminiDockDaemon:
             if rec is None or not rec.conv_id:
                 return {"ok": False, "code": 13, "error": f"active task {task_id} not found"}
             rel_task = os.path.relpath(os.path.realpath(str(rec.task_dir)), os.path.realpath(rec.mount_dir))
+            host_tag = f"[host={self.machine_id}] " if self.machine_id else ""
             steer_prompt = (
-                f"停下手上的,改做:\n{msg}\n\n"
+                f"{host_tag}停下手上的,改做（项目工作目录 {rec.project_dir}）：\n{msg}\n\n"
                 f"请按新指令继续执行，把最终结果写进 {rel_task}/result.md（绝对路径 {rec.result_path}），全部做完最后一行单独写 DONE。"
             )
             st_code, st_data = self.ax.call(["conv-status", "--conv-id", rec.conv_id], priority=PRIORITY_URGENT)
@@ -1932,8 +2133,7 @@ class GeminiDockDaemon:
             if rec.status == "queued" and not rec.conv_id:
                 rec.finish("cancelled", "cancelled", 130, "cancelled", {"event": "cancelled", "exit_code": 130})
                 self._save_task_state(rec)
-                with self._queue_cond:
-                    self._queue_cond.notify_all()
+                self._bump_pool_version()
                 return {"ok": True, "task_id": task_id, "conv_id": "", "status": "cancelled", "slot_clean": True}
             if rec.conv_id:
                 s_code, s_data = self.ax.call(["stop-conv", "--conv-id", rec.conv_id], priority=PRIORITY_URGENT, timeout_sec=10.0)
@@ -1944,8 +2144,7 @@ class GeminiDockDaemon:
                 self._release_lease(rec.conv_id, rec.task_id, False, "cancelled", True)
             rec.finish("cancelled", "cancelled", 130, "cancelled", {"event": "cancelled", "exit_code": 130})
             self._save_task_state(rec)
-            with self._queue_cond:
-                self._queue_cond.notify_all()
+            self._bump_pool_version()
             return {"ok": True, "task_id": task_id, "conv_id": rec.conv_id, "status": "cancelled", "slot_clean": stopped_clean}
 
         if method == "task_status":
@@ -2001,6 +2200,8 @@ class GeminiDockDaemon:
     def _try_dispatch_record(self, rec: TaskRecord, lock_timeout_sec: float = 10.0) -> tuple[bool, bool, int, dict[str, Any]]:
         if rec.cancelled:
             return False, False, 130, {"error": "cancelled"}
+        if rec.serialize_repo_writes and rec.mode != "plan" and self._has_running_write_on_repo(rec.project_dir, exclude_task_id=rec.task_id):
+            return False, True, 13, {"error": "同仓库已有写任务正在运行，排队等待串行执行", "pool_all_busy": True, "queue_reason": "same_repo_write_busy"}
         acquired = self._dispatch_lock.acquire(timeout=lock_timeout_sec)
         if not acquired:
             return False, True, 13, {"error": "geminidockd 派发锁忙", "pool_all_busy": True, "queue_reason": "dispatch_lock_busy"}
@@ -2031,18 +2232,29 @@ class GeminiDockDaemon:
                         pool, str(rec.project_dir), effective_mount, rec.connected_folders
                     )
                     if not preferred_convs and not rec.allow_folder_menu:
-                        has_any_for_mount = any(
-                            isinstance(e, dict)
-                            and (not sanitize_machine_id(str(e.get("machine_id") or "")) or sanitize_machine_id(str(e.get("machine_id") or "")) == self.machine_id)
-                            and (
-                                os.path.realpath(e.get("mount_dir", "")) == effective_mount
-                                or (e.get("mount_dir") and _is_path_under(str(rec.project_dir), str(e.get("mount_dir"))))
-                            )
-                            for e in pool.get("conversations", {}).values()
-                        )
-                        if has_any_for_mount:
+                        now_chk = time.time()
+                        has_busy_or_reserved_for_mount = False
+                        for e in pool.get("conversations", {}).values():
+                            if not isinstance(e, dict):
+                                continue
+                            e_mid = sanitize_machine_id(str(e.get("machine_id") or ""))
+                            if e_mid and self.machine_id and e_mid != self.machine_id:
+                                continue
+                            em = os.path.realpath(e.get("mount_dir", "")) if e.get("mount_dir") else ""
+                            if em != effective_mount and not (e.get("mount_dir") and _is_path_under(str(rec.project_dir), str(e.get("mount_dir")))):
+                                continue
+                            is_busy = e.get("status") == "busy" and _pid_alive(int(e.get("busy_pid") or 0))
+                            try:
+                                is_reserved = float(e.get("reserved_until") or 0.0) > now_chk
+                            except (ValueError, TypeError):
+                                is_reserved = False
+                            if is_busy or is_reserved:
+                                has_busy_or_reserved_for_mount = True
+                                break
+                        if has_busy_or_reserved_for_mount:
                             return False, True, 13, {"error": "当前挂载槽位全部忙碌，已进入队列等待", "pool_all_busy": True, "queue_reason": "pool_busy"}
 
+            self._ensure_task_dir_under_mount(rec, effective_mount)
             t_disp_start = time.time()
             prompt = self._build_prompt(rec.project_dir, effective_mount, rec.task_dir, followup=bool(rec.requested_conv_id))
             d_code = 13
@@ -2065,11 +2277,22 @@ class GeminiDockDaemon:
                     ok = (d_code == 0 and bool(d_resp.get("ok")) and bool(d_resp.get("continued")))
                     if ok:
                         break
+                    if _is_maybe_sent(d_resp):
+                        break
                     err_txt = str(d_resp.get("error") or d_resp.get("message") or "")
+                    if "防串话护栏拦截" in err_txt or "目录标签不匹配" in err_txt:
+                        self._mark_slots_mount_mismatch([rec.requested_conv_id])
+                        break
                     if ("仍在进行中" in err_txt or "AXError -25202" in err_txt or "AXError -25204" in err_txt or "AXError -25205" in err_txt or "AXError -25206" in err_txt) and attempt < 3:
                         time.sleep(1.0 if "仍在进行中" in err_txt else 0.4)
                         continue
                     break
+                if not ok and d_resp.get("in_progress"):
+                    return False, True, 14, {
+                        "error": d_resp.get("error") or f"conversation {rec.requested_conv_id} is currently busy",
+                        "pool_all_busy": True,
+                        "queue_reason": "conv_busy",
+                    }
                 used_cid = rec.requested_conv_id if ok else ""
             else:
                 helper_args = [
@@ -2090,15 +2313,28 @@ class GeminiDockDaemon:
                     helper_args.append("--allow-folder-menu")
                 d_code, d_resp = self.ax.call(helper_args, priority=PRIORITY_DISPATCH)
                 ok = (d_code == 0 and bool(d_resp.get("ok")))
-                if not ok:
+                if not ok and not _is_maybe_sent(d_resp):
                     err_txt = str(d_resp.get("error") or "")
                     if ("AXError -25202" in err_txt or "AXError -25204" in err_txt or "AXError -25205" in err_txt or "AXError -25206" in err_txt):
                         time.sleep(0.4)
                         d_code, d_resp = self.ax.call(helper_args, priority=PRIORITY_DISPATCH)
                         ok = (d_code == 0 and bool(d_resp.get("ok")))
+                if not ok and d_resp.get("invalid_convs"):
+                    self._mark_slots_mount_mismatch([str(c) for c in (d_resp.get("invalid_convs") or []) if c])
                 used_cid = str(d_resp.get("conv_id") or "")
                 if not ok and d_resp.get("pool_all_busy"):
-                    return False, True, d_code, d_resp
+                    with self._tasks_lock:
+                        has_internal = any(
+                            t.task_id != rec.task_id and t.status == "running" and not t.cancelled
+                            and (
+                                os.path.realpath(t.mount_dir or str(t.project_dir)) == effective_mount
+                                or _is_path_under(str(rec.project_dir), t.mount_dir or str(t.project_dir))
+                            )
+                            for t in self._tasks.values()
+                        )
+                    out_resp = dict(d_resp)
+                    out_resp["queue_reason"] = "pool_busy" if has_internal else "external_pool_busy"
+                    return False, True, d_code, out_resp
 
             if ok and used_cid:
                 actual_mount = os.path.realpath(str(d_resp.get("mount_dir") or effective_mount))
@@ -2163,25 +2399,65 @@ class GeminiDockDaemon:
 
     def _dispatch_scheduler_loop(self) -> None:
         while not self._stop_event.is_set():
-            with self._queue_cond:
-                self._queue_cond.wait(timeout=1.0)
-            if self._stop_event.is_set():
-                break
             with self._tasks_lock:
                 queued = [r for r in self._tasks.values() if r.status == "queued" and not r.cancelled]
             if not queued:
+                with self._queue_cond:
+                    self._queue_cond.wait(timeout=1.0)
                 continue
-            queued.sort(key=lambda r: (r.priority, r.queued_ts or r.started_ts, r.task_id))
-            for rec in queued:
+
+            now_mono = time.monotonic()
+            with self._queue_cond:
+                cur_ver = self._pool_version
+                eligible = [
+                    r for r in queued
+                    if r.last_pool_version != cur_ver or now_mono >= r.next_retry_ts
+                ]
+                if not eligible:
+                    soonest = min(r.next_retry_ts for r in queued)
+                    wait_sec = max(0.05, min(soonest - now_mono, 1.0))
+                    self._queue_cond.wait(timeout=wait_sec)
+                    continue
+
+            eligible.sort(key=lambda r: (r.priority, r.queued_ts or r.started_ts, r.task_id))
+            for rec in eligible:
                 if self._stop_event.is_set() or rec.cancelled or rec.status != "queued":
                     continue
-                ok, should_retry, d_code, d_resp = self._try_dispatch_record(rec, lock_timeout_sec=2.0)
+                if rec.queue_reason == "external_pool_busy":
+                    if rec.gemini_was_running_at_queue and not _get_gemini_app_pids():
+                        err_msg = "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"
+                        if rec.finish("failed", "failed", 13, err_msg, {"event": "error", "status": "failed", "exit_code": 13, "error": err_msg}):
+                            self._save_task_state(rec)
+                        continue
+                ok, should_retry, d_code, d_resp = self._try_dispatch_record(rec, lock_timeout_sec=1.0)
                 if not ok and not should_retry:
                     err_msg = str(d_resp.get("error") or d_resp.get("message") or f"queued dispatch failed (code {d_code})")
                     if rec.finish("failed", "failed", d_code or 14, err_msg, {"event": "error", "status": "failed", "exit_code": d_code or 14, "error": err_msg}):
                         self._save_task_state(rec)
                 elif not ok and should_retry:
-                    rec.queue_reason = str(d_resp.get("queue_reason") or rec.queue_reason or "pool_busy")
+                    reason = str(d_resp.get("queue_reason") or rec.queue_reason or "pool_busy")
+                    rec.queue_reason = reason
+                    rec.last_pool_version = cur_ver
+                    if reason == "external_pool_busy":
+                        if _get_gemini_app_pids():
+                            rec.gemini_was_running_at_queue = True
+                        rec.external_busy_retries += 1
+                        max_ext = max(0, int(os.environ.get("GEMINI_APP_MAX_POOL_BUSY_RETRIES", DEFAULT_MAX_POOL_BUSY_RETRIES)))
+                        if rec.external_busy_retries > max_ext:
+                            err_msg = (
+                                f"派发中止：连续 {rec.external_busy_retries} 次扫描未找到可用空闲复用槽位（pool_all_busy），"
+                                f"已停止重试避免持续切换侧边栏。可等待当前任务完成后重试，或执行 "
+                                f"`gemini-app-run prepare-pool --dir {rec.mount_dir or rec.project_dir}` 补充槽位。"
+                            )
+                            if rec.finish("failed", "failed", 13, err_msg, {"event": "error", "status": "failed", "exit_code": 13, "error": err_msg}):
+                                self._save_task_state(rec)
+                            continue
+                        rec.retry_backoff_sec = max(0.1, float(os.environ.get("GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS", DEFAULT_POOL_BUSY_RETRY_WAIT_SECS)))
+                    elif reason == "dispatch_lock_busy":
+                        rec.retry_backoff_sec = 0.3
+                    else:
+                        rec.retry_backoff_sec = 1.5 if rec.retry_backoff_sec <= 0.0 else min(10.0, rec.retry_backoff_sec * 2.0)
+                    rec.next_retry_ts = time.monotonic() + rec.retry_backoff_sec
 
     def _submit_task(self, params: dict[str, Any]) -> dict[str, Any]:
         t0 = time.time()
@@ -2216,7 +2492,7 @@ class GeminiDockDaemon:
         if not project_dir.is_dir():
             return {"ok": False, "code": 2, "error": f"project directory does not exist: {project_dir}"}
 
-        rm_code, rm_data = self.ax.call(["resolve-mount", "--dir", str(project_dir)], priority=PRIORITY_URGENT, timeout_sec=15.0)
+        rm_code, rm_data = self._resolve_mount_cached(str(project_dir))
         mount_mode = rm_data.get("folder_mode", "unconnected") if rm_code == 0 and rm_data.get("ok") else "unconnected"
         mount_dir = rm_data.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
         connected_folders = list(rm_data.get("connected_folders") or [])
@@ -2229,7 +2505,13 @@ class GeminiDockDaemon:
 
         base_effective_mount = os.path.realpath(mount_dir or str(project_dir))
         initial_task_mount = base_effective_mount
-        if clean_repo and not conv_id and base_effective_mount == os.path.realpath(str(project_dir)):
+        if conv_id:
+            with self._locked_pool() as pool_peek:
+                entry_peek = pool_peek.get("conversations", {}).get(conv_id) or {}
+                pm = str(entry_peek.get("mount_dir") or "").strip()
+                if pm and _is_path_under(str(project_dir), pm):
+                    initial_task_mount = os.path.realpath(pm)
+        elif clean_repo and base_effective_mount == os.path.realpath(str(project_dir)):
             with self._locked_pool() as pool_peek:
                 peeked_mount, _, _ = self._select_candidates(
                     pool_peek, str(project_dir), base_effective_mount, connected_folders
@@ -2285,7 +2567,7 @@ class GeminiDockDaemon:
         d_code = 13
         d_resp: dict[str, Any] = {}
         while True:
-            rem_lock = 5.0 if queue_if_busy else max(0.5, min(45.0, max(slot_deadline, t0 + 5.0) - time.time()))
+            rem_lock = 0.2 if queue_if_busy else max(0.5, min(45.0, max(slot_deadline, t0 + 5.0) - time.time()))
             ok, should_retry, d_code, d_resp = self._try_dispatch_record(rec, lock_timeout_sec=rem_lock)
             if ok:
                 with self._tasks_lock:
@@ -2312,6 +2594,15 @@ class GeminiDockDaemon:
                 rec.app_state = "queued"
                 rec.queued_ts = time.time()
                 rec.queue_reason = str(d_resp.get("queue_reason") or "pool_busy")
+                rec.gemini_was_running_at_queue = bool(_get_gemini_app_pids())
+                with self._queue_cond:
+                    rec.last_pool_version = self._pool_version
+                if rec.queue_reason == "external_pool_busy":
+                    rec.external_busy_retries = 1
+                    rec.retry_backoff_sec = max(0.1, float(os.environ.get("GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS", DEFAULT_POOL_BUSY_RETRY_WAIT_SECS)))
+                else:
+                    rec.retry_backoff_sec = 0.3 if rec.queue_reason == "dispatch_lock_busy" else 1.5
+                rec.next_retry_ts = time.monotonic() + rec.retry_backoff_sec
                 with self._tasks_lock:
                     self._tasks[task_id] = rec
                 self._save_task_state(rec)
@@ -2359,6 +2650,7 @@ class GeminiDockDaemon:
     ) -> None:
         if rec.status != "running" or rec.cancelled:
             return
+        rec.conv_not_found_since = None
         alive_path = rec.task_dir / ".alive"
         if t_data.get("backup_skipped"):
             rec.backup_skipped_count += 1
@@ -2392,6 +2684,7 @@ class GeminiDockDaemon:
         elif t_data.get("in_progress"):
             rec.needs_att_since = None
             rec.continue_send_fails = 0
+            rec.no_progress_continues = 0
             rec.last_activity_ts = now
             try:
                 alive_path.write_text(f"{now:.3f}\n", encoding="utf-8")
@@ -2412,9 +2705,10 @@ class GeminiDockDaemon:
             if (now - last_seen) >= idle_continue_sec:
                 if rec.no_progress_continues < MAX_CONTINUE_COUNT and rec.continue_count < MAX_TOTAL_CONTINUE_COUNT:
                     rel_task = os.path.relpath(os.path.realpath(str(rec.task_dir)), os.path.realpath(rec.mount_dir))
+                    host_tag = f"[host={self.machine_id}] " if self.machine_id else ""
                     cont_prompt = (
-                        f"继续按 {rel_task}/brief.md 做完剩下的项，"
-                        f"接着往 {rel_task}/result.md 追加，全部做完最后一行写 DONE。"
+                        f"{host_tag}继续按 {rel_task}/brief.md（绝对路径 {rec.brief_path}，项目工作目录 {rec.project_dir}）做完剩下的项，"
+                        f"接着往 {rel_task}/result.md（绝对路径 {rec.result_path}）追加，全部做完最后一行单独写 DONE。"
                     )
                     c_args = [
                         "continue-conv", "--conv-id", rec.conv_id, "--mount-dir", rec.mount_dir,
@@ -2444,12 +2738,13 @@ class GeminiDockDaemon:
                         rec.emit({"event": "progress", "liveness": "waiting_permission", "message": "needs_attention"})
                     elif c_code == 0 and c_data.get("ok") and c_data.get("in_progress"):
                         rec.continue_send_fails = 0
+                        rec.no_progress_continues = 0
                         rec.last_activity_ts = c_now
                         try:
                             alive_path.write_text(f"{c_now:.3f}\n", encoding="utf-8")
                         except OSError:
                             pass
-                    elif c_code == 0 and c_data.get("ok") and c_data.get("continued"):
+                    elif (c_code == 0 and c_data.get("ok") and c_data.get("continued")) or _is_maybe_sent(c_data):
                         rec.continue_send_fails = 0
                         rec.no_progress_continues += 1
                         rec.continue_count += 1
@@ -2460,7 +2755,8 @@ class GeminiDockDaemon:
                             alive_path.write_text(f"{c_now:.3f}\n", encoding="utf-8")
                         except OSError:
                             pass
-                        rec.emit({"event": "progress", "liveness": "streaming", "message": f"auto_continue ({rec.continue_count})"})
+                        msg_tag = "auto_continue_maybe_sent" if _is_maybe_sent(c_data) else f"auto_continue ({rec.continue_count})"
+                        rec.emit({"event": "progress", "liveness": "streaming", "message": msg_tag})
                     else:
                         rec.continue_send_fails += 1
                         rec.last_continue_attempt_ts = c_now
@@ -2470,7 +2766,40 @@ class GeminiDockDaemon:
                             if rec.finish("failed", "failed", c_code or 14, err_msg, {"event": "error", "status": "failed", "exit_code": c_code or 14, "error": err_msg}):
                                 self._save_task_state(rec)
                 else:
-                    err_msg = f"conversation {rec.conv_id} stopped without DONE after {rec.no_progress_continues} continues"
+                    done_recheck, detail_recheck = _check_result_done(rec.result_path)
+                    if done_recheck:
+                        return
+                    chk_cmd = "poll-tick" if self.ax._poll_tick_supported else "conv-status"
+                    chk_argv = [chk_cmd, "--conv-id", rec.conv_id, "--allow-tool-confirmation"]
+                    if chk_cmd == "poll-tick":
+                        chk_argv.append("--dismiss-backup")
+                    v_code, v_data = self.ax.call(chk_argv, priority=PRIORITY_POLL, timeout_sec=15.0)
+                    if v_code == 2 and chk_cmd == "poll-tick":
+                        self.ax._poll_tick_supported = False
+                        v_code, v_data = self.ax.call(
+                            ["conv-status", "--conv-id", rec.conv_id, "--allow-tool-confirmation"],
+                            priority=PRIORITY_POLL,
+                            timeout_sec=15.0,
+                        )
+                    if v_code == 0 and isinstance(v_data, dict) and v_data.get("conv_found"):
+                        if v_data.get("in_progress") or v_data.get("tool_allowed") or v_data.get("backup_skipped"):
+                            rec.no_progress_continues = 0
+                            rec.last_activity_ts = time.time()
+                            try:
+                                alive_path.write_text(f"{rec.last_activity_ts:.3f}\n", encoding="utf-8")
+                            except OSError:
+                                pass
+                            return
+                        if v_data.get("needs_attention"):
+                            if rec.needs_att_since is None:
+                                rec.needs_att_since = time.time()
+                            rec.app_state = "needs_attention"
+                            rec.emit({"event": "progress", "liveness": "waiting_permission", "message": "needs_attention"})
+                            return
+                    err_msg = (
+                        f"conversation {rec.conv_id} stopped without DONE after {rec.no_progress_continues} continues"
+                        f" ({detail_recheck}; mount_dir={rec.mount_dir}; task_dir={rec.task_dir})"
+                    )
                     self._release_lease(rec.conv_id, rec.task_id, False, "continue_exhausted", rec.no_reserve)
                     if rec.finish("failed", "failed", 16, err_msg, {"event": "error", "status": "failed", "exit_code": 16, "error": err_msg}):
                         self._save_task_state(rec)
@@ -2486,6 +2815,7 @@ class GeminiDockDaemon:
             ]
             for tid in stale_ids:
                 del self._tasks[tid]
+        self._prune_finished_tasks()
         if (now - self._last_maint_ts) >= 300.0:
             self._last_maint_ts = now
             self._maybe_auto_restart_gemini_app(now)
@@ -2550,6 +2880,23 @@ class GeminiDockDaemon:
         uptime = max(up for _, up in pids)
         if not is_slow and uptime < max_up:
             return
+        d_code, d_data = self.ax.call(["composer-ready", "--include-draft"] if is_slow else ["composer-ready"], priority=PRIORITY_URGENT, timeout_sec=5.0)
+        has_draft = (d_code == 0 and isinstance(d_data, dict) and bool(d_data.get("composer_has_draft")))
+        if not is_slow and has_draft:
+            _daemon_log(self.state_dir, f"Skipped preventive Gemini.app restart: composer has unsent draft ({d_data.get('composer_draft_len', 0)} chars)")
+            return
+        if is_slow and has_draft:
+            draft_txt = str(d_data.get("composer_draft_text") or "")
+            if draft_txt.strip():
+                try:
+                    ts_str = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+                    bpath = self.state_dir / f"draft-backup-{ts_str}-{os.getpid()}.txt"
+                    fd = os.open(str(bpath), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as bf:
+                        bf.write(draft_txt)
+                    _daemon_log(self.state_dir, f"Backed up unsent composer draft before slow restart: {bpath}")
+                except OSError:
+                    pass
         reason = slow_reason if is_slow else f"preventive_uptime_{int(uptime)}s"
         _daemon_log(self.state_dir, f"Gemini.app restart triggered ({reason}, uptime={uptime:.0f}s)")
         self.ax.close()
@@ -2607,6 +2954,7 @@ class GeminiDockDaemon:
                     r.last_backup_check_ts = now
 
             did_batch = False
+            conv_lost_sec = max(1.0, float(os.environ.get("GEMINI_APP_RUN_CONV_LOST_SEC", DEFAULT_CONV_LOST_SEC)))
             if self.ax._batch_poll_supported:
                 argv = ["batch-poll"]
                 for r in active:
@@ -2620,11 +2968,22 @@ class GeminiDockDaemon:
                 if b_code == 0 and isinstance(b_data.get("batch_results"), dict):
                     did_batch = True
                     bmap = b_data["batch_results"]
+                    msg_b = str(b_data.get("message") or "")
                     for r in active:
                         item = bmap.get(r.conv_id)
-                        if isinstance(item, dict) and item.get("conv_found"):
+                        if not isinstance(item, dict):
+                            continue
+                        if item.get("conv_found"):
                             self._process_poll_result(r, item, now, idle_continue_sec, needs_att_limit)
-                elif b_code == 2 or not isinstance(b_data.get("batch_results"), dict):
+                        elif b_data.get("gemini_running") and "未能读取 Gemini 主窗口或侧边栏" not in msg_b:
+                            if r.conv_not_found_since is None:
+                                r.conv_not_found_since = now
+                            elif (now - r.conv_not_found_since) >= conv_lost_sec and (now - max(r.last_activity_ts, r.last_result_growth_ts)) >= conv_lost_sec:
+                                err_msg = f"conversation {r.conv_id} lost from sidebar for {conv_lost_sec:.0f}s"
+                                self._release_lease(r.conv_id, r.task_id, False, "lost", r.no_reserve)
+                                if r.finish("failed", "lost", 15, err_msg, {"event": "error", "status": "failed", "exit_code": 15, "error": err_msg}):
+                                    self._save_task_state(r)
+                elif b_code == 2 or (b_code == 0 and not b_data.get("timeout") and not isinstance(b_data.get("batch_results"), dict)):
                     self.ax._batch_poll_supported = False
 
             if not did_batch:
@@ -2643,8 +3002,18 @@ class GeminiDockDaemon:
                             priority=PRIORITY_POLL,
                             timeout_sec=20.0,
                         )
-                    if t_code == 0 and t_data.get("ok") and t_data.get("conv_found"):
-                        self._process_poll_result(r, t_data, time.time(), idle_continue_sec, needs_att_limit)
+                    if t_code == 0 and t_data.get("ok"):
+                        if t_data.get("conv_found"):
+                            self._process_poll_result(r, t_data, time.time(), idle_continue_sec, needs_att_limit)
+                        elif t_data.get("gemini_running") and "未能读取 Gemini 主窗口或侧边栏" not in str(t_data.get("message") or ""):
+                            t_now = time.time()
+                            if r.conv_not_found_since is None:
+                                r.conv_not_found_since = t_now
+                            elif (t_now - r.conv_not_found_since) >= conv_lost_sec and (t_now - max(r.last_activity_ts, r.last_result_growth_ts)) >= conv_lost_sec:
+                                err_msg = f"conversation {r.conv_id} lost from sidebar for {conv_lost_sec:.0f}s"
+                                self._release_lease(r.conv_id, r.task_id, False, "lost", r.no_reserve)
+                                if r.finish("failed", "lost", 15, err_msg, {"event": "error", "status": "failed", "exit_code": 15, "error": err_msg}):
+                                    self._save_task_state(r)
 
             all_streaming = (
                 poll_tick_sec >= 2.0
@@ -2661,13 +3030,20 @@ class GeminiDockDaemon:
         extend_step_sec = max(0.1, float(os.environ.get("GEMINI_DOCK_EXTEND_STEP_SEC", os.environ.get("GEMINI_APP_EXTEND_STEP_SECS", DEFAULT_EXTEND_STEP_SEC))))
         extend_active_window_sec = max(0.2, float(os.environ.get("GEMINI_APP_ACTIVE_WINDOW_SECS", DEFAULT_EXTEND_ACTIVE_WINDOW_SEC)))
         emitted_text = ""
+        last_stat_key: tuple[int, int] | None = None
 
         try:
             while not self._stop_event.is_set() and not rec.cancelled and rec.status == "running":
                 now = time.time()
 
-                # 1. Incremental result.md tail
-                if rec.result_path.is_file():
+                # 1. Incremental result.md tail (stat-guarded single read + in-memory DONE check)
+                try:
+                    st = rec.result_path.stat()
+                    stat_key = (st.st_mtime_ns, st.st_size)
+                except OSError:
+                    stat_key = None
+                if stat_key is not None and stat_key != last_stat_key:
+                    last_stat_key = stat_key
                     try:
                         txt = rec.result_path.read_text(encoding="utf-8", errors="replace")
                     except OSError:
@@ -2695,8 +3071,7 @@ class GeminiDockDaemon:
                         if delta:
                             rec.emit({"event": "delta", "text": delta, "liveness": "streaming"})
 
-                    done, _ = _check_result_done(rec.result_path)
-                    if done:
+                    if _text_has_done(txt):
                         time.sleep(0.25)
                         done2, _ = _check_result_done(rec.result_path)
                         if done2:
@@ -2706,11 +3081,13 @@ class GeminiDockDaemon:
                                     if rec.quality_followups < MAX_QUALITY_FOLLOWUPS and rec.conv_id:
                                         rec.quality_followups += 1
                                         _strip_trailing_done(rec.result_path)
+                                        last_stat_key = None
                                         rel_task = os.path.relpath(os.path.realpath(str(rec.task_dir)), os.path.realpath(rec.mount_dir))
+                                        host_tag = f"[host={self.machine_id}] " if self.machine_id else ""
                                         q_prompt = (
-                                            f"【交回自检未过·第 {rec.quality_followups}/{MAX_QUALITY_FOLLOWUPS} 轮追问】"
-                                            f"请对照 brief.md 修复以下缺失项：{'；'.join(q_issues)}。"
-                                            f"请更新 {rel_task}/result.md（首行必须为「状态: ok|partial|blocked」，含「结果 / 改动 / 验证 / 没做完 / 要我接手」五段），"
+                                            f"{host_tag}【交回自检未过·第 {rec.quality_followups}/{MAX_QUALITY_FOLLOWUPS} 轮追问】"
+                                            f"请对照 {rel_task}/brief.md（绝对路径 {rec.brief_path}，项目工作目录 {rec.project_dir}）修复以下缺失项：{'；'.join(q_issues)}。"
+                                            f"请更新 {rel_task}/result.md（绝对路径 {rec.result_path}；首行必须为「状态: ok|partial|blocked」，含「结果 / 改动 / 验证 / 没做完 / 要我接手」五段），"
                                             f"补全后最后一行单独写 DONE。"
                                         )
                                         q_args = ["continue-conv", "--conv-id", rec.conv_id, "--mount-dir", rec.mount_dir, "--prompt", q_prompt, "--skip-post-wait"]

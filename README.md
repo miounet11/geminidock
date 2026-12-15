@@ -16,6 +16,15 @@
 
 ---
 
+## v2.3.1 稳定性修复一览（防卡死 / 沙箱自愈 / 对齐上游 v1.3.1）
+
+- **沙箱边界自愈**：当槽位实际挂载目录窄于项目目录时，自动将 `task_dir` 迁回 `<project_dir>/.gemini-task/<task_id>`，彻底解决 `../` 越界导致无法写入 `result.md` 的问题，并在复用 `conv_id` 时校验挂载一致性。
+- **防误杀轮询 & 坏槽隔离**：`DEFAULT_IDLE_CONTINUE_SEC` 提至 `30s`、`in_progress=True` 重置 `no_progress_continues`、exit 16 前实时复核、`batch-poll` 瞬时超时不降级、`conv_not_found` 120s 收敛 `lost`；新增 `mount_mismatch` 失格隔离与 `preferredBusyCount`，不再被坏槽或 `excludedConvIds` 卡死在 `queued(pool_busy)`。
+- **AX 稳定性与上游 v1.1.2–v1.3.1 同步**：移除 `"AXUnknown"` 叶子黑名单、双端正文扫描（最新 8 组 + 最旧 4 组）、收紧 `tab_stop_model_selector` 显式匹配、取消发送二次 `axPress` 并引入 `MAYBE_SENT` 保护、增加输入框草稿备份（`composer-ready --include-draft`）及文件夹三态诊断（`menu_empty`/`menu_mismatch`/`unconnected`）。
+- **宿主配置增强**：`setup-agent.sh` 校验可用 `python3` 并为 Codex 写入 `tool_timeout_sec = 3600`；`mcp_server.py`/`acp_server.py` 回传终态 `conv_id` 与实际 `result_path`。
+
+---
+
 ## v2.3.0 新能力一览（零轮询 `wait`/`wait_any` + 锁拆分 + Gemini 1.153 建槽修复 + 槽位治理）
 
 - **统一数据面 & `pool.lock` / `ax_ui.lock` 锁拆分**：`gemini-app-run` 默认路由至 `geminidockd`（消除双轨分脑），纯非 UI RPC（`pool_status`/`health`/`resolve-mount`）免排队毫秒级返回。

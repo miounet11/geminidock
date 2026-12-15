@@ -2,6 +2,15 @@
 
 本项目所有重要变更均记录于此。
 
+## [2.3.1] - 2026-12-15
+
+### 修复与对齐上游（防卡死 / 沙箱自愈 / AX 稳定性）
+- **任务交接目录沙箱自愈与挂载校验**：新增 `_ensure_task_dir_under_mount`（基于 `os.path.realpath` 自动将越出子目录挂载边界的 `task_dir` 迁移至 `<project_dir>/.gemini-task/<task_id>` 并重写 `brief.md`），避免 `../` 相对路径触发 Gemini.app 拒绝写入 `result.md`；并在 `submit` / `followup` / `selectReusableMountedConversation` / `continue-conv` 中严格校验复用 `conv_id` 与挂载目录匹配。
+- **轮询防早死与状态收敛**：将 `DEFAULT_IDLE_CONTINUE_SEC` 提升至 `30.0s`；侧边栏 `in_progress=True` 时重置 `no_progress_continues = 0`；触发 exit 16 前增加最后一次实时 `poll-tick`/`conv-status` 复核；`batch-poll` 单次 `124` 超时不再永久禁用批量轮询；`conv_not_found` 持续 `120.0s` 后收敛为 `lost`（exit 15）；续传/追问提示词补齐 `[host=...]`、`项目工作目录` 与绝对/相对双路径。
+- **池槽位隔离与防假死排队**：引入 `invalid_convs` → `mount_mismatch` 失格隔离，并将 `has_any_for_mount` 收紧为 `has_busy_or_reserved_for_mount`，防止坏槽卡死在 `queued(pool_busy)`；AX 侧新增 `preferredBusyCount` 不再将 `excludedConvIds` 计入 `pool_all_busy`；区分外部占用有限重试（最多 3 次）与用户手动关闭 Gemini.app；侧边栏切会话后校验选中态。
+- **AX 稳定性与上游 `hejingzhouai/geminidock` v1.1.2–v1.3.1 同步**：移除 `"AXUnknown"` 叶子黑名单、恢复/扩展扫描深度（8/12）与正反双端正文扫描（最新 8 组 + 最旧 4 组）、收紧 `tab_stop_model_selector` 显式标签匹配（避免误点 `project` 目录芯片）、侧栏按钮缓存失效自愈、移除发送二次 `axPress` 并引入 `MAYBE_SENT` 保护；补齐 `composer-ready --include-draft`（自动重启前备份/保护输入框草稿）、`prepare-pool-slot` 空闲等待与 `menu_empty`/`menu_mismatch`/`unconnected` 文件夹三态诊断。
+- **MCP/ACP/脚本与多机升级文档修复**：`mcp_server.py` 与 `acp_server.py` 保持 12 工具契约不变，补全 `timeout_min`/`background`/`wait_seconds`/`status(task_id)` 兼容参数并回传终态真实 `conv_id` 与重定向后 `result_path`；`scripts/setup-agent.sh` 校验 `python3 --version` 可用性并补充 Codex `tool_timeout_sec = 3600`；更新 `docs/multi-mac-prompt.md` 为真实源码克隆 + `bash install.sh` + `setup-agent.sh --agent all` + `doctor.sh` 升级路径。
+
 ## [2.3.0] - 2026-12-15
 
 ### 新增与优化（对应 GitHub Issues #1, #2, #3）
