@@ -16,7 +16,16 @@
 
 ---
 
-## v2.2.0 新能力一览（命令前缀路由 + 10 任务异步排队 + 多 Mac 同账号隔离 + 两段式切模型）
+## v2.3.0 新能力一览（零轮询 `wait`/`wait_any` + 锁拆分 + Gemini 1.153 建槽修复 + 槽位治理）
+
+- **统一数据面 & `pool.lock` / `ax_ui.lock` 锁拆分**：`gemini-app-run` 默认路由至 `geminidockd`（消除双轨分脑），纯非 UI RPC（`pool_status`/`health`/`resolve-mount`）免排队毫秒级返回。
+- **零轮询等待协议**：新增 `geminidock wait <task_id...> [--any|--all] [--timeout 1800]` 与 MCP 第 12 工具 `wait_any`，`wait` 默认 `wait_mode="until_done"` 不再因微增量频繁唤醒宿主。
+- **Gemini 1.153 兼容 & AX 性能优化**：`ServeSessionCache`（槽位验证缓存 + 25s 备份卡片负缓存）、自底向上 $O(1)$ `axFind`、排除「附加」工具菜单并优先复用已挂载 chip、`AXError -25205` 重试、修复 `--skip-post-wait` 校验与模型 `:highest` 后缀静默降级。
+- **槽位自动轮换 & 工程卫生**：支持 `GEMINI_DOCK_MAX_SLOT_TURNS`（默认 8）与 `GEMINI_DOCK_MAX_SLOT_BACKUP_MB`（200MB）`stale` 标记、`prepare-pool --rotate-stale`、`geminidock gc --keep-days 7`、`mode="plan"` 默认 `no_reserve=true` 与 `.git/info/exclude` 兜底。
+
+---
+
+## v2.2.0 能力一览（命令前缀路由 + 10 任务异步排队 + 多 Mac 同账号隔离 + 两段式切模型）
 
 - **命令式前缀路由（零静默干扰）**：仅当消息以 `gp:`（只读规划）、`gr:`（只读审查）、`g:`（可写实现）、`g[carbon]:`（指定模型）、`gf:`（同会话追问）或 `gs:`（查池状态）开头时才调度 Gemini.app；`setup-agent.sh` 自动写入各大宿主全局规则，`scripts/shell-shortcuts.sh` 提供终端 `gp`/`gr`/`gd`/`gs`/`gmodel` 快捷命令。
 - **10 任务异步排队 + 同仓写串行**：`submit` 槽位全忙时秒返 `status="queued"` 与 `queue_position`，后台 `_dispatch_scheduler_loop` 在释槽后按优先级自动接续；同仓库写任务默认串行防覆盖，只读 `mode="plan"` 与其他仓库并发不阻塞。

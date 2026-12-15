@@ -2,6 +2,15 @@
 
 本项目所有重要变更均记录于此。
 
+## [2.3.0] - 2026-12-15
+
+### 新增与优化（对应 GitHub Issues #1, #2, #3）
+- **统一数据面与锁拆分**：`gemini-app-run` 默认通过 `DaemonClient` 路由至 `geminidockd`（保留 `GEMINI_APP_RUN_NO_DAEMON=1` 直连兜底）；将原单一 `dispatch.lock` 拆分为毫秒级 `pool.lock`（保护 `conv_pool.json`）与 `ax_ui.lock`（仅保护真实 AX UI 操作），纯非 UI RPC（`resolve-mount` / `check --no-ui` / `pool_status` / `health`）免排队并发返回。
+- **零轮询等待协议与 `wait_any`**：新增 `geminidock wait <task_id...> [--any|--all] [--timeout 1800]` 阻塞式 CLI 与 MCP 第 12 工具 `wait_any`；`wait` 默认启用 `wait_mode="until_done"`（不再因中间微增量频繁唤醒宿主 LLM），并支持 `coalesce_ms` 增量聚合。
+- **Gemini.app v1.153 建槽兼容与 AX 性能消除 $O(N^2)$**：`ax_helper.swift` 新增 `ServeSessionCache`（槽位验证缓存、25s 备份卡片负缓存、5s 模型读缓存与配额缓存）；`axFind` 支持自底向上 `reverseChildren` 与跳过 `AXOutline`；`findBackupLimitContinueButton` 改为自底向上早退扫描且仅查 `AXScrollArea` 末尾节点；`isFolderMenuButton` 严格排除 `附加`/`Attach` 工具按钮并在 `connectFolderViaMenu`/`startNewTask` 优先复用已挂载目录 chip；`pressSidebarConversationWithRetry` 支持 `AXError -25205/-25206` 重试与父级容器回退。
+- **状态机与可靠性修复**：修复 `--skip-post-wait` 静默丢弃 `verifySubmitted` 返回值导致的 60s 批量失败（未清空时自动补按复核或返回 `code=14`）；修复 `geminidockd` 活跃 `in_progress` 任务不更新 `last_activity_ts` 导致 15 分钟误杀、自动延时单次暴涨 1800s（改为 `+300s` 渐进延时）以及 `continue-conv` 失败死循环；补全 `followup` 队列参数透传与队列任务的 `dispatch_seconds`/`queue_wait_sec` 落盘；修复模型别名带 `:highest`/`:high` 等推理后缀时触发静默降级的问题。
+- **槽位治理、升级自愈与工程卫生**：新增 `GEMINI_DOCK_MAX_SLOT_TURNS`（默认 8）与 `GEMINI_DOCK_MAX_SLOT_BACKUP_MB`（默认 200MB）`stale` 标记、`prepare-pool --rotate-stale`、`geminidock gc --keep-days 7`、`mode="plan"` 默认 `no_reserve=true`、`clean_repo=true` 回落 `.gemini-task/` 时自动写入 `.git/info/exclude`；`geminidockd` 支持 `daemon.log` 轮转日志、内存终态 TTL 清理、空闲预防性 App 重启与版本/mtime 变更自动优雅重启；`doctor.sh` 与 `install.sh` 增加备份体积、嵌套目录、旧版/孤儿 `mcp_server.py` 进程检测及 ACP 30s 超时放宽。
+
 ## [2.2.0] - 2026-12-15
 
 ### 新增

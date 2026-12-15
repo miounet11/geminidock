@@ -515,6 +515,7 @@ class TestGeminiAppRunBackground(unittest.TestCase):
         env["GEMINI_APP_RUN_HELPER_BIN"] = str(self.fake_helper)
         env["FAKE_HELPER_LOG"] = str(self.log_file)
         env["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(p) for p in (connected or [])])
+        env["GEMINI_APP_RUN_NO_DAEMON"] = "1"
         env.pop("GEMINI_APP_RUN_ALLOW_OPEN_PANEL", None)
         env.pop("GEMINI_APP_RUN_ALLOW_FOLDER_MENU", None)
         env.pop("GEMINI_APP_RUN_RESERVE_SEC", None)

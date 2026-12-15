@@ -28,7 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from geminidockd import DaemonClient, normalize_conv_id  # noqa: E402
 
 ACP_PROTOCOL_VERSION = 1
-SERVER_VERSION = "2.2.0"
+SERVER_VERSION = "2.3.0"
 
 _STDOUT_LOCK = threading.Lock()
 

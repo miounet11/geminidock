@@ -51,7 +51,7 @@ BIN_DIR="$HOME/.local/bin"
 BIN_LINK="$BIN_DIR/gemini-app-run"
 DOCK_LINK="$BIN_DIR/geminidock"
 
-echo "=== GeminiDock v2.2.0 安装/升级 ==="
+echo "=== GeminiDock v2.3.0 安装/升级 ==="
 
 # 1. 系统与架构检查（macOS 15+ & Apple Silicon arm64，对齐官方 Gemini.app 最低要求）
 OS_NAME="$(uname -s)"
@@ -294,6 +294,22 @@ echo ""
 echo "4. 可选终端快捷命令（gp/gr/gd/gs/gmodel）："
 echo "   echo '[ -f ~/.local/share/geminidock/scripts/shell-shortcuts.sh ] && source ~/.local/share/geminidock/scripts/shell-shortcuts.sh' >> ~/.zshrc"
 echo ""
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  if [[ -f "$INSTALL_DIR/geminidockd.py" ]]; then
+    python3 - "$INSTALL_DIR" <<'PY' >/dev/null 2>&1 || true
+import sys
+sys.path.insert(0, sys.argv[1])
+from geminidockd import DaemonClient
+DaemonClient().ensure_running(timeout_sec=5.0)
+PY
+    echo "✓ 已预启动最新版 geminidockd 守护进程"
+  fi
+  STALE_MCP_PIDS="$(ps -eo pid=,args= 2>/dev/null | awk '/mcp_server\.py/ {print $1}' | tr '\n' ' ' || true)"
+  if [[ -n "${STALE_MCP_PIDS// /}" ]]; then
+    echo "提示：检测到正在运行的 mcp_server.py 进程 (${STALE_MCP_PIDS})，升级后请重启对应宿主应用以加载新版 12 工具。"
+  fi
+fi
 
 if [[ "$DRY_RUN" -eq 0 && "$SKIP_CHECK" -eq 0 ]]; then
   echo "4. 正在运行快速自检 (gemini-app-run check)..."

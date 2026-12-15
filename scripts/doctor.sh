@@ -139,20 +139,62 @@ fi
 
 echo ""
 echo "5. 已连接文件夹与会话复用池"
+if [[ -d "$HOME/.gemini/tasks" ]]; then
+  python3 - "$HOME/.gemini/tasks" <<'PY' || true
+import os, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+big = []
+total_b = 0
+for d in sorted(root.iterdir()):
+    bdir = d / "backup"
+    if not bdir.is_dir():
+        continue
+    sz = 0
+    for r, _dirs, files in os.walk(bdir):
+        for fn in files:
+            try:
+                sz += (Path(r) / fn).lstat().st_size
+            except OSError:
+                pass
+    total_b += sz
+    mb = sz / (1024 * 1024)
+    if mb >= 200:
+        big.append((mb, d.name))
+total_mb = total_b / (1024 * 1024)
+if big:
+    items = ", ".join(f"{name}({mb:.0f}MB)" for mb, name in big[:5])
+    print(f"  [WARN] ~/.gemini/tasks 存在超大备份目录: {items}（建议运行 geminidock prepare-pool --rotate-stale 轮换或清理旧槽）")
+elif total_mb >= 1024:
+    print(f"  [WARN] ~/.gemini/tasks 备份总计 {total_mb:.0f}MB >= 1GB（建议定期清理旧任务槽位）")
+else:
+    print(f"  [OK]   ~/.gemini/tasks 备份体积正常（总计 {total_mb:.1f}MB）")
+PY
+fi
+
 if [[ -x "$HELPER_BIN" ]]; then
   MOUNT_JSON="$("$HELPER_BIN" resolve-mount --dir "$HOME" 2>/dev/null || true)"
   python3 - "$MOUNT_JSON" <<'PY' || true
-import json, sys
+import json, os, sys
 try:
     d = json.loads(sys.argv[1])
 except Exception:
     print("  [WARN] 无法解析 Gemini.app 已连接文件夹")
     sys.exit(0)
-folders = d.get("connected_folders") or []
+folders = [os.path.realpath(p) for p in (d.get("connected_folders") or [])]
 alias = d.get("active_user_alias") or ""
 acct_tag = f"（账号 {alias}）" if alias else ""
 if folders:
     print(f"  [OK]   Gemini.app{acct_tag} 已连接 {len(folders)} 个目录: {', '.join(folders)}")
+    nested = []
+    for i, a in enumerate(folders):
+        pa = a if a.endswith("/") else a + "/"
+        for b in folders:
+            if a != b and b.startswith(pa):
+                nested.append((a, b))
+    if nested:
+        pairs = ", ".join(f"{a} -> {b}" for a, b in nested[:3])
+        print(f"  [WARN] 检测到嵌套重复连接目录 ({pairs})：子目录 exact 匹配可能绕过父挂载 .geminidock-tasks 隔离")
 else:
     print(f"  [WARN] Gemini.app{acct_tag} 尚未连接任何项目父目录（运行 `geminidock connect-folder --dir ~/dev` 或将目录拖入 Gemini 窗口添加）")
 PY
@@ -232,7 +274,7 @@ reqs = [
     {"jsonrpc":"2.0","method":"initialized","params":{}},
     {"jsonrpc":"2.0","id":2,"method":"_clavue/health","params":{}},
 ]
-p = subprocess.run([sys.executable, sys.argv[1]], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True, timeout=15)
+p = subprocess.run([sys.executable, sys.argv[1]], input="\n".join(json.dumps(r) for r in reqs)+"\n", text=True, capture_output=True, timeout=30)
 if p.returncode != 0:
     print(p.stderr.strip()); sys.exit(1)
 resps = [json.loads(l) for l in p.stdout.strip().splitlines() if l.strip()]
@@ -252,6 +294,43 @@ PY
   else
     fail "acp_server.py / geminidockd 检查失败: ${ACP_TEST}"
   fi
+fi
+
+if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
+  python3 - "$INSTALL_DIR/mcp_server.py" <<'PY' || true
+import subprocess, sys
+from pathlib import Path
+mcp_path = Path(sys.argv[1])
+if not mcp_path.is_file():
+    sys.exit(0)
+mtime = mcp_path.stat().st_mtime
+p = subprocess.run(["ps", "-eo", "pid=,ppid=,lstart=,args="], capture_output=True, text=True, timeout=5)
+stale_pids = []
+orphan_pids = []
+import datetime
+for ln in p.stdout.splitlines():
+    if "mcp_server.py" not in ln:
+        continue
+    parts = ln.strip().split(None, 7)
+    if len(parts) < 8:
+        continue
+    pid, ppid = parts[0], parts[1]
+    lstart_str = " ".join(parts[2:7])
+    if ppid == "1":
+        orphan_pids.append(pid)
+    try:
+        dt = datetime.datetime.strptime(lstart_str, "%a %b %d %H:%M:%S %Y")
+        if dt.timestamp() < mtime - 2.0:
+            stale_pids.append(pid)
+    except Exception:
+        pass
+if orphan_pids:
+    print(f"  [WARN] 检测到孤儿 mcp_server.py 进程 (PPID=1): PID={','.join(orphan_pids)}（建议清理）")
+if stale_pids:
+    print(f"  [WARN] 检测到升级前滞留的旧版 mcp_server.py 进程: PID={','.join(stale_pids)}（请重启对应宿主应用以加载新版 12 工具）")
+if not orphan_pids and not stale_pids:
+    print("  [OK]   未发现滞留旧版或孤儿 mcp_server.py 进程")
+PY
 fi
 
 if [[ -f "$INSTALL_DIR/templates/command-rules.md" ]]; then

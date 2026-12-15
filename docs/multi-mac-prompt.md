@@ -1,44 +1,39 @@
-# 多机一键安装 / 原地升级 GeminiDock v2.2.0 提示词（Grok Build / 通用 Agent）
+# 多机一键安装 / 原地升级 GeminiDock v2.3.0 提示词（Grok Build / 通用 Agent）
 
-将下面整段提示词直接粘贴到另一台 Mac（无论是全新安装，还是已安装 v1.x / v2.0.x / v2.1.0 需要原地升级）的 **Grok Build**（或 Antigravity / Clavue / Cursor）中执行一次，即可完成 `v2.2.0` 升级、多机 `machine_id` 隔离、命令前缀全局规则与全宿主接入：
+将下面整段提示词直接粘贴到另一台 Mac（无论是全新安装，还是已安装 v1.x / v2.0.x / v2.1.0 / v2.2.0 需要原地升级）的 Agent 对话框中执行：
 
 ```text
-在这台 Mac 上安装或原地升级 GeminiDock 到最新 v2.2.0（https://github.com/miounet11/geminidock.git，含命令前缀全局规则 gp:/gr:/g:/gf:/gs:、10 任务异步排队与同仓写串行、多 Mac 同账号 machine_id 槽位隔离、两段式纯后台模型切换 set_model、常驻引擎 geminidockd、ACP v1 服务端 geminidock-acp 与异步并发 11 工具 MCP v2），并自动配置/更新本机已有的 Cursor、clavue、agy（Antigravity）、Grok Build（以及 Codex / Claude Code，如已安装）。完成后告诉我版本号、machine_id、已接好的宿主、自检结果以及还需要我手动点哪两下。
+在这台 Mac 上安装或原地升级 GeminiDock 到最新 v2.3.0（包含：双锁分离 AXWorker、Gemini 1.153 文件夹菜单适配与 chip 短路、O(1) 侧边栏/Backup Limit 查找、任务活动续期与无限阻塞修复、wait(until_done) / wait_any、stale 槽位自动轮换与 failed 冷却自愈、geminidock wait / gc、异步并发 12 工具 MCP v2 与 ACP v1 协议）：
 
-前置检查（不满足就停下来告诉我缺什么）：
-- 必须是 Apple Silicon (arm64) + macOS 15 或更高版本
-- 已安装并登录 /Applications/Gemini.app
-- 已安装 python3 与 swiftc（不要运行 setup-mcp.sh，不要安装 desktop-commander）
+1. 获取最新 v2.3.0 代码：
+   - 如果 `~/.local/share/geminidock` 已存在，先备份本地旧配置（如有本地改动请 stash），然后 `git -C ~/.local/share/geminidock fetch --all && git -C ~/.local/share/geminidock checkout main && git -C ~/.local/share/geminidock pull --ff-only`；
+   - 如果不存在，执行：
+     `git clone https://github.com/miounet11/geminidock.git ~/.local/share/geminidock`
+   - 若 GitHub 连接慢，再配置代理后重试。
+2. 重新编译原生 Swift AX Helper 并安装 CLI + Daemon + ACP + MCP + 通用规则：
+   `cd ~/.local/share/geminidock && ./install.sh`
+   确认 `cat ~/.local/share/geminidock/VERSION` 输出 `2.3.0`，且 `~/.local/bin/gemini-ax-helper` 为最新编译产物（如果之前跑着旧版 `geminidockd` 守护进程，重新运行一次 `geminidock pool-status` 或让它按 VERSION 自动热重启，必要时执行 `geminidock daemon-stop` 后再 `geminidock pool-status`）。
+3. 一键幂等更新全部已安装宿主的 MCP v2（12 工具）与命令规则（会自动按需合并/写入 Antigravity、Claude Code、Codex、Cursor、Clavue、OpenClaw，并覆盖旧版 v1/v2.0/v2.1/v2.2 规则块）：
+   `~/.local/share/geminidock/scripts/install-command-rules.sh --all`
+   `~/.local/share/geminidock/scripts/install-mcp.sh`
+   同时确保 shell 启动文件（`~/.zshrc`）加载了 `scripts/shell-shortcuts.sh`，若已有旧版 source 行则无需重复追加。
+4. 清理旧版遗留脏状态并做全套体检：
+   - 如果此前有卡死的 failed/stale 槽位，执行：
+     `geminidock release-slot --all-failed`
+     `geminidock prepare-pool --rotate-stale`
+     `geminidock gc`
+   - 执行 `~/.local/share/geminidock/scripts/doctor.sh`，逐项检查：
+     - macOS 辅助功能（Accessibility）权限是否已授权给终端与 `gemini-ax-helper`
+     - `/Applications/Gemini.app` 是否存在且已登录、未锁屏（如果刚升级过 Gemini.app，建议 `⌘Q` 完整重启一次）
+     - `~/.local/bin/geminidock`、`geminidockd`、`geminidock-acp`、`geminidock-mcp` 是否在 `PATH` 中且可执行
+     - `geminidock pool-status` 是否返回本机独立 `machine_id` 与正常槽位
+     - 各宿主（Antigravity / Codex / Claude Code / Cursor / Clavue / OpenClaw）的 MCP 与规则是否已更新到 `v2.3.0`
+5. 冒烟验证：
+   - 运行 `python3 -m unittest discover -s ~/.local/share/geminidock -p "test_*.py"` 确认全部测试通过
+   - 运行 `~/.local/share/geminidock/scripts/install-mcp.sh --dry-run` 确认 12 工具 MCP 配置健康
+   - 提醒我需要重启或重新打开的宿主客户端（如 Antigravity / Cursor / Claude Code / Codex）以加载新版 12 工具 MCP v2。
 
-安装 / 原地升级步骤：
-1. 获取最新 v2.2.0 代码：
-   - 如果本地已有 geminidock 仓库（例如 /tmp/geminidock-v2 或 ~/dev/geminicli 且 remote 为 miounet11/geminidock），先 `git fetch --tags origin && git checkout main && git pull --ff-only origin main`（若本地有冲突或非干净仓库，直接重新 `git clone https://github.com/miounet11/geminidock.git /tmp/geminidock-v2`）。
-   - 如果没有本地仓库，执行：`git clone https://github.com/miounet11/geminidock.git /tmp/geminidock-v2`
-2. 进入仓库目录执行安装/原地升级（会自动优雅停止旧版 geminidockd、用本机 swiftc 无警告重编 gemini-ax-helper、更新 ~/.local/share/geminidock 与 ~/.local/bin 软链）：
-   cd <geminidock仓库目录>
-   bash install.sh --add-path
-   确认 `cat ~/.local/share/geminidock/VERSION` 输出 `2.2.0`，且 `~/.local/bin/{geminidock,gemini-app-run,geminidock-acp,geminidockd}` 均存在。
-3. 一键幂等更新全部已安装宿主的 MCP v2（11 工具）、ACP Peer、Skill 与命令前缀全局规则（自动备份 .bak）：
-   bash scripts/setup-agent.sh --agent all
-   注意：绝不要把 gemini-app skill 放到 ~/.gemini/config/skills/（防止 Gemini App 套娃）。
-4. 运行体检并确认 FAIL=0：
-   bash ~/.local/share/geminidock/scripts/doctor.sh
-5. 自动引导装载项目父目录 $HOME/dev 并预建暖槽（不乱连别的目录）：
-   - 先运行 `geminidock resolve-mount --dir "$HOME/dev"`：
-     - 如果还不是 `exact` 或 `parent`，直接运行 `geminidock connect-folder --dir "$HOME/dev" --wait-sec 120`（它会自动唤起 Gemini 官方文件夹选择框并等待我授权，并提示我：只要在弹框选中 `$HOME/dev` 点「选择」→「允许」，或者直接从 Finder 把 `$HOME/dev` 拖进 Gemini.app 窗口即可）。
-     - 如果 `connect-folder` 返回退出码 12，提示我打开 `Gemini.app → ⌘, → 常规` 打开任务模式 / Mac 本地操作总开关，或直接从 Finder 把 `$HOME/dev` 拖入 Gemini.app 主窗口。
-   - 一旦 `resolve-mount` 或 `connect-folder` 成功（退出码 0），紧接着自动检查 `gemini-app-run pool-status`：若 `$HOME/dev` 下空闲槽位不足 2 个，自动执行：
-     `gemini-app-run prepare-pool --dir "$HOME/dev" --count 3`
-6. 权限与连通性实测：
-   - 若 `check` 或 `doctor.sh` 报退出码 10（辅助功能未授权）：执行 `open -R ~/.local/share/geminidock/gemini-ax-helper`，提醒我在「系统设置 → 隐私与安全性 → 辅助功能」开启 `gemini-ax-helper` 与对应宿主应用/终端（若升级过请先点 `-` 删除旧项再点 `+` 重加）。
-   - 若报 `screen_locked: true`，提醒我解锁 Mac 屏幕后重试。
-   - 如果本机装了 `clavue` 且 `$HOME/dev` 已挂载且未锁屏，运行：
-     `clavue peers list --json | grep -A 5 gemini-desktop || true`
-     `clavue acp-fleet probe --peer gemini-desktop --cwd "$HOME/dev" --timeout 90s --json`
-
-最后用简短几行告诉我：
-1. 安装后的 VERSION 与 git commit、`doctor.sh` 的 PASS/WARN/FAIL；
-2. 哪些宿主已升级/接入成功（提醒我把 Cursor / Antigravity / Grok Build 等宿主 `⌘Q` 完全退出重开以加载新版 9 工具 MCP v2）；
-3. `$HOME/dev` 挂载与暖槽数量、`clavue acp-fleet probe` 是否返回 `ok: true` / `PONG`（若未测则说明原因）；
-4. 日常新对话怎么用（异步 MCP `submit` + `wait(max_wait_sec=45)`、Clavue 原生 ACP `gemini-desktop`、以及 CLI `--task-root mount` 保持仓库干净）。
+完成后给我一份简明结果报告（版本号、已更新的宿主列表、machine_id、doctor.sh 结果、测试结果、以及是否需要补充 macOS 辅助功能授权或重启宿主）。
 ```
+
+升级完成后，这台新机器即可与你其他 Mac 共享同一套仓库和命令前缀（`gp:` / `gr:` / `g:` / `gf:` / `gm:` / `gs:`），通过异步 MCP `submit` + `wait(wait_mode="until_done")` / `wait_any` 自动队列、按 `machine_id` 隔离，互不抢槽。

@@ -41,7 +41,7 @@ let kSendEnableTimeoutSec: Double = 3.0 // 依据: AXValue 写入后等待 send_
 let kSubmitVerifyHalfTimeoutSec: Double = 2.5 // 依据: 首次按发送后确认已提交,超时后台重试一次(总 5s); 实测: 0.5-0.8s 出现 stop_button 且输入框清空; 未验证: 网络抖动场景
 let kBackupPromptPostDispatchWaitSec: Double = 1.5 // 依据: 派发后短窗检测立即弹出的备份上限提示卡片,同时不拖慢并发派发锁; 实测: 晚弹卡片由轮询阶段 dismiss-backup-prompt 兜底; 未验证: 不同体量目录首次弹窗延迟分布
 let kSkipPostWaitSettleUs: UInt32 = 150_000 // 依据: 12-11 并发锁优化，--skip-post-wait 模式下点击发送后仅等待 150ms 让 SwiftUI 接收点击即放锁，其余等生成开始与晚弹备份卡片移到锁外轮询阶段处理
-let kSkipPostWaitQuickVerifySec: Double = 0.3 // 依据: 12-11 并发锁优化，--skip-post-wait 模式下锁内快速确认窗口上限 0.3s，不阻塞后续高优状态查询与停对话
+let kSkipPostWaitQuickVerifySec: Double = 0.6 // 依据: --skip-post-wait 模式下锁内快速确认窗口上限 0.6s，未清空时补按一次并复核
 let kBackupPromptDismissWaitSec: Double = 2.0 // 依据: 后台 AXPress「继续」后等待备份上限卡片消失确认; 实测: AXPress 后 SwiftUI 卡片 0.2-0.5s 移除; 未验证: 高负载极限刷新耗时
 let kMaxReuseScanCandidates = 15 // 依据: 侧边栏复用扫描候选上限,平衡冷启动发现成功率与派发耗时; 实测: 15 条以内扫描 <2s; 未验证: 超长历史列表场景
 let kSidebarToggleTimeoutSec: Double = 1.5 // 依据: 侧边栏折叠时后台按 sidebar_toggle 等待会话列表出现; 实测: 0.2-0.4s 展开; 未验证: 高负载极限耗时
@@ -62,6 +62,74 @@ let kRenamePollIntervalMs: UInt32 = 40 // 依据: 侧栏重命名菜单与输入
 let kMaxModelCycleSteps = 10 // 依据: Gemini.app 模型列表最多约 4-8 档，上限 10 步防死循环
 let kModelSwitchWaitSec: Double = 0.8 // 依据: 按下「下一个模型」菜单项后等待 tab_stop_model_selector 文案刷新的上限
 let kSidebarPressMaxRetries = 3 // 依据: SwiftUI 虚拟化侧栏重排偶发 AXError -25202/-25204，重定位句柄最多重试 3 次
+let kVerifiedSlotCacheTTLSec: Double = 600.0 // 依据: serve 常驻会话槽位挂载校验缓存 10 分钟，避免每次派发全正文遍历
+let kBackupNegativeCacheTTLSec: Double = 25.0 // 依据: 无备份上限卡片负缓存 25 秒，避免轮询空扫 AX 树
+let kModelReadCacheTTLSec: Double = 5.0 // 依据: read-model 短缓存 5 秒，降低重复查询 AX 开销
+let kQuotaLimitedModelTTLSec: Double = 300.0 // 依据: 已知配额达上限模型缓存 5 分钟，减少无效切换探测
+let kBackupScrollTailLimit = 8 // 依据: 备份上限卡片仅出现在最新回合底部，仅扫描 AXScrollArea 末尾 8 个子节点
+
+final class ServeSessionCache {
+    struct VerifiedSlotEntry {
+        var mountCanonical: String
+        var machineId: String
+        var verifiedAt: CFAbsoluteTime
+    }
+
+    var verifiedSlots: [String: VerifiedSlotEntry] = [:]
+    var backupNegativeCache: [String: CFAbsoluteTime] = [:]
+    var cachedModelName: String = ""
+    var cachedModelRaw: String = ""
+    var cachedModelAt: CFAbsoluteTime = 0
+    var modelCycleOrder: [String] = []
+    var quotaLimitedModels: [String: CFAbsoluteTime] = [:]
+
+    func isBackupNegativeCached(key: String, now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> Bool {
+        guard let ts = backupNegativeCache[key] else { return false }
+        if (now - ts) < kBackupNegativeCacheTTLSec {
+            return true
+        }
+        backupNegativeCache.removeValue(forKey: key)
+        return false
+    }
+
+    func setBackupNegativeCache(key: String, now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        backupNegativeCache[key] = now
+    }
+
+    func clearBackupNegativeCache(key: String) {
+        backupNegativeCache.removeValue(forKey: key)
+    }
+
+    func isSlotVerified(convId: String, mountCanonical: String, machineId: String, now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> Bool {
+        guard let entry = verifiedSlots[convId] else { return false }
+        if (now - entry.verifiedAt) >= kVerifiedSlotCacheTTLSec {
+            verifiedSlots.removeValue(forKey: convId)
+            return false
+        }
+        return entry.mountCanonical == mountCanonical && entry.machineId == machineId
+    }
+
+    func markSlotVerified(convId: String, mountCanonical: String, machineId: String, now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        verifiedSlots[convId] = VerifiedSlotEntry(mountCanonical: mountCanonical, machineId: machineId, verifiedAt: now)
+    }
+
+    func isModelQuotaLimited(_ modelName: String, now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> Bool {
+        let key = modelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let ts = quotaLimitedModels[key] else { return false }
+        if (now - ts) < kQuotaLimitedModelTTLSec {
+            return true
+        }
+        quotaLimitedModels.removeValue(forKey: key)
+        return false
+    }
+
+    func markModelQuotaLimited(_ modelName: String, now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) {
+        let key = modelName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !key.isEmpty {
+            quotaLimitedModels[key] = now
+        }
+    }
+}
 
 struct BatchConvPollItem: Codable {
     var conv_found: Bool
@@ -524,12 +592,31 @@ func axFrame(_ el: AXUIElement) -> CGRect? {
     return CGRect(origin: pt, size: sz)
 }
 
-func axFind(_ el: AXUIElement, maxDepth: Int = kDefaultMaxAXDepth, depth: Int = 0, pred: (AXUIElement) -> Bool) -> AXUIElement? {
+func axFind(
+    _ el: AXUIElement,
+    maxDepth: Int = kDefaultMaxAXDepth,
+    depth: Int = 0,
+    reverseChildren: Bool = false,
+    skipRoles: Set<String> = [],
+    pred: (AXUIElement) -> Bool
+) -> AXUIElement? {
+    if depth > 0 && !skipRoles.isEmpty && skipRoles.contains(axString(el, kAXRoleAttribute)) {
+        return nil
+    }
     if pred(el) { return el }
     if depth >= maxDepth { return nil }
-    for c in axChildren(el) {
-        if let f = axFind(c, maxDepth: maxDepth, depth: depth + 1, pred: pred) {
-            return f
+    let children = axChildren(el)
+    if reverseChildren {
+        for c in children.reversed() {
+            if let f = axFind(c, maxDepth: maxDepth, depth: depth + 1, reverseChildren: true, skipRoles: skipRoles, pred: pred) {
+                return f
+            }
+        }
+    } else {
+        for c in children {
+            if let f = axFind(c, maxDepth: maxDepth, depth: depth + 1, reverseChildren: false, skipRoles: skipRoles, pred: pred) {
+                return f
+            }
         }
     }
     return nil
@@ -724,28 +811,36 @@ func contentRoot(_ mw: AXUIElement, fallbackDepth: Int = 20) -> (AXUIElement, In
 
 func findComposerTextArea(_ mw: AXUIElement) -> AXUIElement? {
     let (root, depth) = contentRoot(mw, fallbackDepth: 20)
-    return axFind(root, maxDepth: depth, pred: { el in
+    return axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"], pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXTextArea" else { return false }
         let desc = axString(el, kAXDescriptionAttribute)
         let help = axString(el, kAXHelpAttribute)
         return desc.contains("分配任务") || desc.contains("接下来做什么") || desc.contains("问问") ||
                desc.contains("Assign") || desc.contains("Ask") || desc.lowercased().contains("what's next") ||
                help.contains("Gemini") || !desc.isEmpty
-    }) ?? axFind(root, maxDepth: depth, pred: { axString($0, kAXRoleAttribute) == "AXTextArea" })
+    }) ?? axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"], pred: { axString($0, kAXRoleAttribute) == "AXTextArea" })
+}
+
+func isFolderMenuButton(desc: String, help: String = "") -> Bool {
+    let d = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+    let h = help.trimmingCharacters(in: .whitespacesAndNewlines)
+    if d == "附加" || d == "Attach" || h.contains("添加文件和工具") || h.lowercased().contains("add files") {
+        return false
+    }
+    return d == "文件夹" || d == "Folders" || d == "Folder"
 }
 
 func findFolderButton(_ mw: AXUIElement) -> AXUIElement? {
     let (root, depth) = contentRoot(mw, fallbackDepth: 15)
-    return axFind(root, maxDepth: depth, pred: { el in
+    return axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"], pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
-        let d = axString(el, kAXDescriptionAttribute)
-        return d == "文件夹" || d == "Folders" || d == "Folder"
+        return isFolderMenuButton(desc: axString(el, kAXDescriptionAttribute), help: axString(el, kAXHelpAttribute))
     })
 }
 
 func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
     let (root, depth) = contentRoot(mw, fallbackDepth: 15)
-    return axFind(root, maxDepth: depth, pred: { el in
+    return axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"], pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let h = axString(el, kAXHelpAttribute)
         let d = axString(el, kAXDescriptionAttribute)
@@ -756,22 +851,37 @@ func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
 func hasExactFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
     guard hasRemoveFolderButton(mw) else { return false }
     let (root, depth) = contentRoot(mw, fallbackDepth: 15)
-    return axFind(root, maxDepth: depth, pred: { el in
+    return axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"], pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
-        return d == expectedName && h == expectedName
+        return d == expectedName && (h == expectedName || h.isEmpty || h.hasSuffix("/" + expectedName))
     }) != nil
 }
 
 func hasSelectedFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
     let (root, depth) = contentRoot(mw, fallbackDepth: 15)
-    return axFind(root, maxDepth: depth, pred: { el in
+    return axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"], pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
-        return (d == expectedName && h == expectedName) || h == "移除此选择" || h == "Remove this selection"
+        return (d == expectedName && (h == expectedName || h.isEmpty || h.hasSuffix("/" + expectedName))) ||
+               h == "移除此选择" || h == "Remove this selection"
     }) != nil
+}
+
+func findStopButton(_ mw: AXUIElement) -> AXUIElement? {
+    let (root, depth) = contentRoot(mw, fallbackDepth: 18)
+    return axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"], pred: {
+        axString($0, "AXIdentifier") == "stop_button"
+    })
+}
+
+func findSendButton(_ mw: AXUIElement) -> AXUIElement? {
+    let (root, depth) = contentRoot(mw, fallbackDepth: 18)
+    return axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"], pred: {
+        axString($0, "AXIdentifier") == "send_button"
+    })
 }
 
 func isInTaskMode(_ mw: AXUIElement) -> Bool {
@@ -784,7 +894,7 @@ func isInTaskMode(_ mw: AXUIElement) -> Bool {
         }
     }
     let (root, depth) = contentRoot(mw, fallbackDepth: 18)
-    if let btn = axFind(root, maxDepth: depth, pred: { el in
+    if let btn = axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"], pred: { el in
         let id = axString(el, "AXIdentifier")
         return id == "chat-input-mode-assign" || id == "chat-input-mode-toggle" || id.hasPrefix("chat-input-mode-")
     }) {
@@ -1042,9 +1152,8 @@ func conversationMatchesMountDirAndPath(_ mw: AXUIElement, mountCanonical: Strin
 }
 
 func isConversationIdleAndReady(_ mw: AXUIElement) -> Bool {
-    let (root, depth) = contentRoot(mw, fallbackDepth: 18)
     // 若正在生成（存在 stop_button），绝不复用，防止串话
-    if axFind(root, maxDepth: depth, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
+    if findStopButton(mw) != nil {
         return false
     }
     if findBackupLimitContinueButton(mw) != nil {
@@ -1251,8 +1360,30 @@ func pressSidebarConversationWithRetry(
         if err == .success {
             return (.success, target)
         }
+        if err == .attributeUnsupported || err == .actionUnsupported {
+            // AXError -25205/-25206: 句柄或操作受限，尝试父级 AXCell/AXRow 或设置选中属性后重试
+            var curParent = axParent(target.element)
+            for _ in 0..<2 {
+                guard let p = curParent else { break }
+                let role = axString(p, kAXRoleAttribute)
+                if role == "AXCell" || role == "AXRow" {
+                    if axPress(p) == .success {
+                        return (.success, target)
+                    }
+                    if AXUIElementSetAttributeValue(p, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
+                        return (.success, target)
+                    }
+                }
+                if role == "AXOutline" || role == "AXScrollArea" { break }
+                curParent = axParent(p)
+            }
+        }
         lastErr = err
-        if err != .invalidUIElement && err != .cannotComplete && err != .failure {
+        if err != .invalidUIElement &&
+           err != .cannotComplete &&
+           err != .failure &&
+           err != .attributeUnsupported &&
+           err != .actionUnsupported {
             return (err, target)
         }
     }
@@ -1284,7 +1415,8 @@ func selectReusableMountedConversation(
     mountCanonical: String,
     preferredConvIds: [String],
     excludedConvIds: Set<String>,
-    myMachineId: String = ""
+    myMachineId: String = "",
+    cache: ServeSessionCache? = nil
 ) -> ReuseSelectionOutcome {
     guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
         return ReuseSelectionOutcome(ok: false, convId: nil, skippedBusyCount: 0, error: "未能展开或读取 Gemini 侧边栏会话列表")
@@ -1378,14 +1510,21 @@ func selectReusableMountedConversation(
             }
             if chipOk {
                 if !myMachineId.isEmpty {
-                    let (scanRoot, scanDepth) = contentRoot(wCheck, fallbackDepth: 20)
-                    var texts: [String] = []
-                    collectNonSidebarTexts(scanRoot, maxDepth: scanDepth, out: &texts)
-                    if !bodyBelongsToMachine(texts.joined(separator: "\n"), myMachineId: myMachineId) {
-                        skippedBusy += 1
-                        continue
+                    let lowerDesc = itemNow.desc.lowercased()
+                    let lowerMine = myMachineId.lowercased()
+                    let sidebarOwned = lowerDesc.contains("gd:\(lowerMine)#") || lowerDesc.contains("[host=\(lowerMine)]")
+                    let cacheOwned = cache?.isSlotVerified(convId: cand.item.id, mountCanonical: mountCanonical, machineId: myMachineId) ?? false
+                    if !sidebarOwned && !cacheOwned {
+                        let (scanRoot, scanDepth) = contentRoot(wCheck, fallbackDepth: 20)
+                        var texts: [String] = []
+                        collectNonSidebarTexts(scanRoot, maxDepth: scanDepth, out: &texts)
+                        if !bodyBelongsToMachine(texts.joined(separator: "\n"), myMachineId: myMachineId) {
+                            skippedBusy += 1
+                            continue
+                        }
                     }
                 }
+                cache?.markSlotVerified(convId: cand.item.id, mountCanonical: mountCanonical, machineId: myMachineId)
                 return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
             }
         } else {
@@ -1428,7 +1567,7 @@ func findNewChatSidebarButton(_ mw: AXUIElement) -> AXUIElement? {
 
 func findTaskModeToggleButton(_ mw: AXUIElement) -> AXUIElement? {
     let (root, depth) = contentRoot(mw, fallbackDepth: 18)
-    return axFind(root, maxDepth: depth, pred: { el in
+    return axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"], pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let id = axString(el, "AXIdentifier")
         if id == "chat-input-mode-assign" || id == "chat-input-mode-toggle" || id.hasPrefix("chat-input-mode-") {
@@ -1446,7 +1585,7 @@ func findTaskModeToggleButton(_ mw: AXUIElement) -> AXUIElement? {
 
 func isNewChatComposerReady(_ axApp: AXUIElement, _ curWin: AXUIElement) -> Bool {
     if findTaskModeToggleButton(curWin) != nil { return true }
-    if isInTaskMode(curWin) && findFolderButton(curWin) != nil { return true }
+    if isInTaskMode(curWin) && (findFolderButton(curWin) != nil || hasRemoveFolderButton(curWin)) { return true }
     let modeMenuTitles: Set<String> = ["切换到任务", "Switch to Task", "切換至任務", "切换到对话", "Switch to Chat", "切換至對話"]
     if findMenuBarItem(axApp, titles: modeMenuTitles, requireEnabled: true) != nil { return true }
     if let ta = findComposerTextArea(curWin) {
@@ -1458,7 +1597,7 @@ func isNewChatComposerReady(_ axApp: AXUIElement, _ curWin: AXUIElement) -> Bool
     return false
 }
 
-func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> (ok: Bool, error: String?) {
+func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement, preserveMountName: String? = nil) -> (ok: Bool, error: String?) {
     var ready = false
 
     // 策略 1: 侧边栏「发起新对话」按钮（优先后台直点）
@@ -1517,8 +1656,11 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> (ok: Bool, error: 
     }
 
     if let w = getMainWindow(axApp) {
+        if let keepName = preserveMountName, !keepName.isEmpty, hasExactFolderChip(w, expectedName: keepName) {
+            return (true, nil)
+        }
         let (cRoot, cDepth) = contentRoot(w, fallbackDepth: 18)
-        if let rmBtn = axFind(cRoot, maxDepth: cDepth, pred: { el in
+        if let rmBtn = axFind(cRoot, maxDepth: cDepth, reverseChildren: true, skipRoles: ["AXOutline"], pred: { el in
             guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
             let h = axString(el, kAXHelpAttribute)
             let d = axString(el, kAXDescriptionAttribute)
@@ -1526,7 +1668,7 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> (ok: Bool, error: 
         }) {
             if axPress(rmBtn) == .invalidUIElement, let wRetry = getMainWindow(axApp) {
                 let (rRoot, rDepth) = contentRoot(wRetry, fallbackDepth: 18)
-                if let rmRetry = axFind(rRoot, maxDepth: rDepth, pred: { el in
+                if let rmRetry = axFind(rRoot, maxDepth: rDepth, reverseChildren: true, skipRoles: ["AXOutline"], pred: { el in
                     guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
                     let h = axString(el, kAXHelpAttribute)
                     return h == "移除此选择" || h == "Remove this selection"
@@ -1536,7 +1678,7 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> (ok: Bool, error: 
             }
             _ = waitUntil(timeoutSec: 2.0, intervalMs: 60) {
                 guard let w2 = getMainWindow(axApp) else { return false }
-                return findFolderButton(w2) != nil
+                return findFolderButton(w2) != nil || !hasRemoveFolderButton(w2)
             }
         }
     }
@@ -1775,6 +1917,33 @@ func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMoun
     let prevName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
     let authorizedSet = Set(readAuthorizedConnectedFolders())
 
+    let expectedMount: String
+    if let pref = preferredMountDir, !pref.isEmpty {
+        expectedMount = canonicalPath(pref)
+    } else if let best = findBestConnectedRoot(targetCanonical: targetCanonical, roots: Array(authorizedSet)) {
+        expectedMount = best
+    } else {
+        expectedMount = targetCanonical
+    }
+    let expectedBase = URL(fileURLWithPath: expectedMount).lastPathComponent
+    if let mwNow = getMainWindow(axApp),
+       !expectedBase.isEmpty,
+       hasExactFolderChip(mwNow, expectedName: expectedBase),
+       (authorizedSet.isEmpty || authorizedSet.contains(expectedMount)) {
+        let mode = (expectedMount == targetCanonical) ? "exact" : "parent"
+        return FolderConnectOutcome(ok: true, mode: mode, mountDir: expectedMount, foregroundSec: 0.0, prevAppName: prevName, error: nil)
+    }
+    if let mwNow = getMainWindow(axApp), findFolderButton(mwNow) == nil {
+        return FolderConnectOutcome(
+            ok: false,
+            mode: "",
+            mountDir: "",
+            foregroundSec: 0,
+            prevAppName: prevName,
+            error: "未在任务模式界面找到「文件夹」按钮（Gemini 1.153+ 已将「附加」改为工具菜单，且当前输入区未挂载目标目录 chip「\(expectedBase)」）。建议：复用已有祖先槽位、执行 `geminidock release-slot --all-failed` 恢复冷却槽位，或在 Gemini.app 新建任务区先挂好该目录后重试。"
+        )
+    }
+
     struct MenuPick {
         var matchedPath: String?
         var pressErr: AXError = .failure
@@ -1897,30 +2066,60 @@ func isBackupLimitCardGroup(_ el: AXUIElement) -> Bool {
 }
 
 func findBackupLimitContinueButton(_ mw: AXUIElement) -> AXUIElement? {
-    let (root, depth) = contentRoot(mw, fallbackDepth: kDefaultMaxAXDepth)
-    var cards: [AXUIElement] = []
-    axFindAll(root, maxDepth: depth, pred: { isBackupLimitCardGroup($0) }, out: &cards)
-    for card in cards {
-        if let btn = axFind(card, maxDepth: 3, pred: { isContinueActionButton($0) }) {
-            return btn
-        }
-    }
-    return nil
-}
-
-func dismissBackupLimitCardIfPresent(_ axApp: AXUIElement, waitTimeoutSec: Double = 0.0) -> Bool {
-    var targetBtn: AXUIElement? = nil
-    if waitTimeoutSec > 0 {
-        _ = waitUntil(timeoutSec: waitTimeoutSec, intervalMs: kDefaultPollIntervalMs) {
-            guard let w = getMainWindow(axApp) else { return false }
-            if let btn = findBackupLimitContinueButton(w) {
-                targetBtn = btn
+    let (root, maxDepth) = contentRoot(mw, fallbackDepth: 16)
+    func isInsideBackupCard(_ btn: AXUIElement) -> Bool {
+        var cur: AXUIElement? = btn
+        for _ in 0..<3 {
+            guard let parent = cur.flatMap({ axParent($0) }) else { break }
+            if CFEqual(parent, mw) { break }
+            if axString(parent, kAXRoleAttribute) == "AXGroup" && isBackupLimitCardGroup(parent) {
                 return true
             }
-            return false
+            cur = parent
         }
-    } else if let w = getMainWindow(axApp) {
-        targetBtn = findBackupLimitContinueButton(w)
+        return false
+    }
+
+    func walkBottomUp(_ el: AXUIElement, depth: Int) -> AXUIElement? {
+        let role = axString(el, kAXRoleAttribute)
+        if depth > 0 && role == "AXOutline" { return nil }
+        if role == "AXButton" && isContinueActionButton(el) && isInsideBackupCard(el) {
+            return el
+        }
+        if depth >= maxDepth { return nil }
+        let children = axChildren(el)
+        let slice = (role == "AXScrollArea" && children.count > kBackupScrollTailLimit)
+            ? Array(children.suffix(kBackupScrollTailLimit))
+            : children
+        for c in slice.reversed() {
+            if let hit = walkBottomUp(c, depth: depth + 1) {
+                return hit
+            }
+        }
+        return nil
+    }
+    return walkBottomUp(root, depth: 0)
+}
+
+func dismissBackupLimitCardIfPresent(
+    _ axApp: AXUIElement,
+    waitTimeoutSec: Double = 0.0,
+    prefoundButton: AXUIElement? = nil
+) -> Bool {
+    var targetBtn: AXUIElement? = prefoundButton
+    if targetBtn == nil {
+        if waitTimeoutSec > 0 {
+            _ = waitUntil(timeoutSec: waitTimeoutSec, intervalMs: kDefaultPollIntervalMs) {
+                guard let w = getMainWindow(axApp) else { return false }
+                if let btn = findBackupLimitContinueButton(w) {
+                    targetBtn = btn
+                    return true
+                }
+                return false
+            }
+        } else if let w = getMainWindow(axApp) {
+            targetBtn = findBackupLimitContinueButton(w)
+        }
     }
 
     guard let btn = targetBtn else { return false }
@@ -1932,6 +2131,10 @@ func dismissBackupLimitCardIfPresent(_ axApp: AXUIElement, waitTimeoutSec: Doubl
         return findBackupLimitContinueButton(w) == nil
     }
     return true
+}
+
+func evaluateSkipPostWaitSubmit(firstVerified: Bool, retryVerified: Bool) -> Bool {
+    return firstVerified || retryVerified
 }
 
 // MARK: - Background Prompt Input & Send
@@ -1961,28 +2164,23 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
     }
 
     let hasSend = waitUntil(timeoutSec: kSendEnableTimeoutSec, intervalMs: 60) {
-        guard let w = getMainWindow(axApp) else { return false }
-        let (root, depth) = contentRoot(w, fallbackDepth: 18)
-        guard let sb = axFind(root, maxDepth: depth, pred: { axString($0, "AXIdentifier") == "send_button" }) else {
+        guard let w = getMainWindow(axApp),
+              let sb = findSendButton(w) else {
             return false
         }
         return axBool(sb, kAXEnabledAttribute) ?? false
     }
 
     guard hasSend,
-          let w = getMainWindow(axApp) else {
-        return (false, false, "未找到可用的发送按钮(send_button)")
-    }
-    let (sendRoot, sendDepth) = contentRoot(w, fallbackDepth: 18)
-    guard let sendBtn = axFind(sendRoot, maxDepth: sendDepth, pred: { axString($0, "AXIdentifier") == "send_button" }) else {
+          let w = getMainWindow(axApp),
+          let sendBtn = findSendButton(w) else {
         return (false, false, "未找到可用的发送按钮(send_button)")
     }
 
     func verifySubmitted(timeout: Double) -> Bool {
         return waitUntil(timeoutSec: timeout, intervalMs: 100) {
             guard let w2 = getMainWindow(axApp) else { return false }
-            let (r2, d2) = contentRoot(w2, fallbackDepth: 18)
-            if axFind(r2, maxDepth: d2, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
+            if findStopButton(w2) != nil {
                 return true
             }
             if let ta2 = findComposerTextArea(w2) {
@@ -1998,11 +2196,8 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
     let pressErr = axPress(sendBtn)
     if pressErr == .invalidUIElement || pressErr == .cannotComplete {
         usleep(80_000)
-        if let wRetrySend = getMainWindow(axApp) {
-            let (sr2, sd2) = contentRoot(wRetrySend, fallbackDepth: 18)
-            if let sb2 = axFind(sr2, maxDepth: sd2, pred: { axString($0, "AXIdentifier") == "send_button" }) {
-                _ = axPress(sb2)
-            }
+        if let wRetrySend = getMainWindow(axApp), let sb2 = findSendButton(wRetrySend) {
+            _ = axPress(sb2)
         }
     }
 
@@ -2012,7 +2207,23 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
         if dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0) {
             backupSkipped = true
         }
-        _ = verifySubmitted(timeout: kSkipPostWaitQuickVerifySec)
+        let firstSubmitted = verifySubmitted(timeout: kSkipPostWaitQuickVerifySec)
+        var retrySubmitted = false
+        if !firstSubmitted {
+            if !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0) {
+                backupSkipped = true
+            }
+            if let wRetry = getMainWindow(axApp),
+               let sbRetry = findSendButton(wRetry),
+               (axBool(sbRetry, kAXEnabledAttribute) ?? false) {
+                _ = axPress(sbRetry)
+                usleep(kSkipPostWaitSettleUs)
+                retrySubmitted = verifySubmitted(timeout: 0.8)
+            }
+        }
+        if !evaluateSkipPostWaitSubmit(firstVerified: firstSubmitted, retryVerified: retrySubmitted) {
+            return (false, backupSkipped, "后台点击发送按钮后输入框未清空（skip-post-wait 快速校验失败），任务可能未成功发出")
+        }
         return (true, backupSkipped, nil)
     }
 
@@ -2034,12 +2245,10 @@ func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPost
 
     var submitted = verifySubmitted(timeout: kSubmitVerifyHalfTimeoutSec)
     if !submitted {
-        if let wRetry = getMainWindow(axApp) {
-            let (rRetry, dRetry) = contentRoot(wRetry, fallbackDepth: 18)
-            if let sbRetry = axFind(rRetry, maxDepth: dRetry, pred: { axString($0, "AXIdentifier") == "send_button" }),
-               (axBool(sbRetry, kAXEnabledAttribute) ?? false) {
-                axPress(sbRetry)
-            }
+        if let wRetry = getMainWindow(axApp),
+           let sbRetry = findSendButton(wRetry),
+           (axBool(sbRetry, kAXEnabledAttribute) ?? false) {
+            axPress(sbRetry)
         }
         submitted = verifySubmitted(timeout: kSubmitVerifyHalfTimeoutSec)
     }
@@ -2108,13 +2317,35 @@ func extractModelName(fromLabel raw: String) -> String {
     return s
 }
 
+func stripModelReasoningSuffix(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard let colonIdx = trimmed.lastIndex(of: ":") else { return trimmed }
+    let base = String(trimmed[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+    let suffix = String(trimmed[trimmed.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    let reasoningSuffixes: Set<String> = [
+        "highest", "xhigh", "high", "medium", "med", "low", "minimal", "min", "max", "default", "thinking", "fast"
+    ]
+    if !base.isEmpty && reasoningSuffixes.contains(suffix) {
+        return base
+    }
+    return trimmed
+}
+
 func expandModelPreferenceList(_ rawSpec: String) -> [String] {
-    let spec = rawSpec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if spec.isEmpty { return [] }
+    let rawLower = rawSpec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if rawLower.isEmpty { return [] }
+    if rawLower.contains(",") {
+        return rawLower.split(separator: ",")
+            .map { stripModelReasoningSuffix(String($0)) }
+            .filter { !$0.isEmpty }
+    }
+    let spec = stripModelReasoningSuffix(rawLower)
     if ["strongest", "heavy", "highest", "max", "best", "最强", "最高"].contains(spec) {
         if let envList = ProcessInfo.processInfo.environment["GEMINI_DOCK_STRONGEST_MODELS"],
            !envList.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let parsed = envList.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+            let parsed = envList.split(separator: ",")
+                .map { stripModelReasoningSuffix(String($0)) }
+                .filter { !$0.isEmpty }
             if !parsed.isEmpty { return parsed }
         }
         return ["carbon", "neon", "ultra", "pro", "thinking"]
@@ -2122,14 +2353,11 @@ func expandModelPreferenceList(_ rawSpec: String) -> [String] {
     if ["fast", "light", "quick", "快速", "轻量"].contains(spec) {
         return ["hydrogen", "fast", "flash", "auto"]
     }
-    if spec.contains(",") {
-        return spec.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
-    }
     return [spec]
 }
 
 func normalizeModelAlias(_ text: String) -> String {
-    var s = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var s = stripModelReasoningSuffix(text)
     s = s.replacingOccurrences(of: "自动", with: "auto")
     s = s.replacingOccurrences(of: "自動", with: "auto")
     s = s.replacingOccurrences(of: "思考", with: "thinking")
@@ -2148,7 +2376,7 @@ func modelNameMatchesToken(_ modelName: String, token: String) -> Bool {
 }
 
 func fallbackModelPreferenceList(_ rawSpec: String) -> [String] {
-    let spec = rawSpec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let spec = stripModelReasoningSuffix(rawSpec)
     if spec.hasPrefix("carbon") {
         return ["neon", "ultra", "pro", "thinking", "hydrogen", "auto"]
     }
@@ -2191,7 +2419,7 @@ func pickBestModelWithFallback(
 
 func findModelSelectorButton(_ mw: AXUIElement) -> AXUIElement? {
     let (root, depth) = contentRoot(mw, fallbackDepth: 18)
-    if let exact = axFind(root, maxDepth: depth, pred: { axString($0, "AXIdentifier") == "tab_stop_model_selector" }) {
+    if let exact = axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"], pred: { axString($0, "AXIdentifier") == "tab_stop_model_selector" }) {
         return exact
     }
     let keywords = [
@@ -2199,7 +2427,7 @@ func findModelSelectorButton(_ mw: AXUIElement) -> AXUIElement? {
         "carbon", "neon", "hydrogen", "pro", "flash", "fast", "thinking", "ultra",
         "思考", "模型", "深度", "2.5", "3.0", "4.0",
     ]
-    return axFind(root, maxDepth: depth) { el in
+    return axFind(root, maxDepth: depth, reverseChildren: true, skipRoles: ["AXOutline"]) { el in
         let role = axString(el, kAXRoleAttribute)
         guard role == "AXPopUpButton" || role == "AXMenuButton" || role == "AXButton" else { return false }
         let text = [axString(el, kAXTitleAttribute), axString(el, kAXDescriptionAttribute), axString(el, "AXIdentifier"), axString(el, kAXValueAttribute)]
@@ -2209,13 +2437,22 @@ func findModelSelectorButton(_ mw: AXUIElement) -> AXUIElement? {
     }
 }
 
-func readCurrentModel(_ axApp: AXUIElement) -> (readable: Bool, rawLabel: String, cleanName: String) {
+func readCurrentModel(_ axApp: AXUIElement, cache: ServeSessionCache? = nil, forceFresh: Bool = false) -> (readable: Bool, rawLabel: String, cleanName: String) {
+    let now = CFAbsoluteTimeGetCurrent()
+    if !forceFresh, let c = cache, !c.cachedModelName.isEmpty, (now - c.cachedModelAt) < kModelReadCacheTTLSec {
+        return (true, c.cachedModelRaw, c.cachedModelName)
+    }
     guard let mw = getMainWindow(axApp), let el = findModelSelectorButton(mw) else {
         return (false, "", "")
     }
     let rawLabel = [axString(el, kAXDescriptionAttribute), axString(el, kAXTitleAttribute), axString(el, kAXValueAttribute)]
         .first { !$0.isEmpty } ?? axString(el, "AXIdentifier")
     let clean = extractModelName(fromLabel: rawLabel)
+    if !rawLabel.isEmpty, let c = cache {
+        c.cachedModelRaw = rawLabel
+        c.cachedModelName = clean
+        c.cachedModelAt = now
+    }
     return (!rawLabel.isEmpty, rawLabel, clean)
 }
 
@@ -2225,7 +2462,8 @@ func switchModelViaPopoverFallback(
     initialRaw: String,
     initialName: String,
     initialAvailable: [String],
-    allowFallback: Bool = true
+    allowFallback: Bool = true,
+    cache: ServeSessionCache? = nil
 ) -> (ok: Bool, switched: Bool, currentRaw: String, currentName: String, available: [String], warning: String?) {
     guard let app = getGeminiApp(), let mw = getMainWindow(axApp), let selectorBtn = findModelSelectorButton(mw) else {
         return (false, false, initialRaw, initialName, initialAvailable, "Popover 兜底未能定位模型选择按钮")
@@ -2283,6 +2521,9 @@ func switchModelViaPopoverFallback(
     }
 
     let allNames = candidates.map { $0.name }
+    for item in candidates where item.quotaLimited {
+        cache?.markModelQuotaLimited(item.name)
+    }
     let enabledNames = candidates.filter { $0.enabled }.map { $0.name }
     let mergedAvailable = Array(Set(initialAvailable + allNames)).sorted()
 
@@ -2291,7 +2532,7 @@ func switchModelViaPopoverFallback(
           let targetItem = candidates.first(where: { $0.name == best && $0.enabled }) else {
         if let m = findOpenNonSidebarMenu(mw) { _ = axCancel(m) }
         if let p = axFind(mw, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXPopover" }) { _ = axCancel(p) }
-        let cur = readCurrentModel(axApp)
+        let cur = readCurrentModel(axApp, cache: cache, forceFresh: true)
         return (
             false,
             false,
@@ -2304,7 +2545,7 @@ func switchModelViaPopoverFallback(
 
     _ = axPress(targetItem.el)
     _ = waitUntil(timeoutSec: 1.5, intervalMs: 50) {
-        let cur = readCurrentModel(axApp)
+        let cur = readCurrentModel(axApp, cache: cache, forceFresh: true)
         return cur.readable && cur.cleanName == best
     }
     if let m = findOpenNonSidebarMenu(mw) {
@@ -2313,7 +2554,7 @@ func switchModelViaPopoverFallback(
     if let p = axFind(mw, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXPopover" }) {
         _ = axCancel(p)
     }
-    let cur = readCurrentModel(axApp)
+    let cur = readCurrentModel(axApp, cache: cache, forceFresh: true)
     let ok = cur.readable && cur.cleanName == best
     let warnMsg: String?
     if !ok {
@@ -2336,10 +2577,11 @@ func switchModelViaPopoverFallback(
 func switchModelBackground(
     _ axApp: AXUIElement,
     targetSpec: String,
-    allowFallback: Bool = true
+    allowFallback: Bool = true,
+    cache: ServeSessionCache? = nil
 ) -> (ok: Bool, switched: Bool, currentRaw: String, currentName: String, available: [String], warning: String?) {
     let trimmedSpec = targetSpec.trimmingCharacters(in: .whitespacesAndNewlines)
-    let initial = readCurrentModel(axApp)
+    let initial = readCurrentModel(axApp, cache: cache, forceFresh: true)
     if trimmedSpec.isEmpty {
         return (initial.readable, false, initial.rawLabel, initial.cleanName, initial.cleanName.isEmpty ? [] : [initial.cleanName], nil)
     }
@@ -2355,7 +2597,7 @@ func switchModelBackground(
     let nextModelTitles: Set<String> = ["下一个模型", "Next Model", "下一個模型"]
     func pressNextModelOnce(prevName: String) -> (changed: Bool, raw: String, clean: String) {
         guard let nextItem = findMenuBarItem(axApp, titles: nextModelTitles, requireEnabled: true) else {
-            let cur = readCurrentModel(axApp)
+            let cur = readCurrentModel(axApp, cache: cache, forceFresh: true)
             return (false, cur.rawLabel, cur.cleanName)
         }
         var err = axPress(nextItem)
@@ -2363,14 +2605,14 @@ func switchModelBackground(
             err = axPress(retryItem)
         }
         guard err == .success else {
-            let cur = readCurrentModel(axApp)
+            let cur = readCurrentModel(axApp, cache: cache, forceFresh: true)
             return (false, cur.rawLabel, cur.cleanName)
         }
         let changed = waitUntil(timeoutSec: kModelSwitchWaitSec, intervalMs: 40) {
-            let cur = readCurrentModel(axApp)
+            let cur = readCurrentModel(axApp, cache: cache, forceFresh: true)
             return cur.readable && !cur.cleanName.isEmpty && cur.cleanName != prevName
         }
-        let cur = readCurrentModel(axApp)
+        let cur = readCurrentModel(axApp, cache: cache, forceFresh: true)
         return (changed && cur.cleanName != prevName, cur.rawLabel, cur.cleanName)
     }
 
@@ -2389,10 +2631,12 @@ func switchModelBackground(
         curName = step.clean
         if prefs.count == 1, modelNameMatchesToken(curName, token: prefs[0]) {
             if !seenOrder.contains(curName) { seenOrder.append(curName) }
+            if let c = cache { c.modelCycleOrder = seenOrder }
             return (true, curName != initial.cleanName, curRaw, curName, seenOrder, nil)
         }
         if prefs.count > 1, let topPref = prefs.first, modelNameMatchesToken(curName, token: topPref) {
             if !seenOrder.contains(curName) { seenOrder.append(curName) }
+            if let c = cache { c.modelCycleOrder = seenOrder }
             return (true, curName != initial.cleanName, curRaw, curName, seenOrder, nil)
         }
         if curName == initial.cleanName {
@@ -2402,20 +2646,25 @@ func switchModelBackground(
             seenOrder.append(curName)
         }
     }
+    if let c = cache, !seenOrder.isEmpty {
+        c.modelCycleOrder = seenOrder
+    }
 
-    guard let best = pickBestModel(candidates: seenOrder, targetSpec: trimmedSpec) else {
+    let usableOrder = seenOrder.filter { !(allowFallback && (cache?.isModelQuotaLimited($0) ?? false)) }
+    guard let best = pickBestModel(candidates: usableOrder.isEmpty ? seenOrder : usableOrder, targetSpec: trimmedSpec) else {
         let popRes = switchModelViaPopoverFallback(
             axApp,
             targetSpec: trimmedSpec,
             initialRaw: curRaw,
             initialName: curName,
             initialAvailable: seenOrder,
-            allowFallback: allowFallback
+            allowFallback: allowFallback,
+            cache: cache
         )
         if popRes.ok || !allowFallback {
             return popRes
         }
-        let fb = pickBestModelWithFallback(candidates: seenOrder, targetSpec: trimmedSpec, allowFallback: true)
+        let fb = pickBestModelWithFallback(candidates: usableOrder.isEmpty ? seenOrder : usableOrder, targetSpec: trimmedSpec, allowFallback: true)
         guard let fbModel = fb.picked else {
             return popRes
         }
@@ -2460,7 +2709,8 @@ func switchModelBackground(
         initialRaw: initial.rawLabel,
         initialName: curName,
         initialAvailable: seenOrder,
-        allowFallback: allowFallback
+        allowFallback: allowFallback,
+        cache: cache
     )
 }
 
@@ -2496,7 +2746,8 @@ func executeCommand(
     _ cmd: String,
     _ args: [String],
     cachedApp: inout NSRunningApplication?,
-    cachedAXApp: inout AXUIElement?
+    cachedAXApp: inout AXUIElement?,
+    cache: ServeSessionCache
 ) -> JSONResult {
 
     if cmd == "poll-tick" {
@@ -2589,10 +2840,16 @@ func executeCommand(
         let tStop0 = CFAbsoluteTimeGetCurrent()
         var hasStop = false
         if isSelected, let mwNow = getMainWindow(axApp) {
-            let (stopRoot, stopDepth) = contentRoot(mwNow, fallbackDepth: 18)
-            hasStop = axFind(stopRoot, maxDepth: stopDepth, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil
-            if dismissBackup && findBackupLimitContinueButton(mwNow) != nil {
-                backupSkipped = dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0)
+            if !sidebarBusy {
+                hasStop = findStopButton(mwNow) != nil
+            }
+            if dismissBackup && !cache.isBackupNegativeCached(key: convId) {
+                if let bBtn = findBackupLimitContinueButton(mwNow) {
+                    backupSkipped = dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0, prefoundButton: bBtn)
+                    cache.clearBackupNegativeCache(key: convId)
+                } else {
+                    cache.setBackupNegativeCache(key: convId)
+                }
             }
         }
         let stopCheckMs = round((CFAbsoluteTimeGetCurrent() - tStop0) * 10000.0) / 10.0
@@ -2630,6 +2887,7 @@ func executeCommand(
         var convIds: [String] = []
         var allowTool = false
         var dismissBackup = false
+        var checkBackupConvs: Set<String> = []
         var i = 1
         while i < args.count {
             if args[i] == "--conv-id", i + 1 < args.count {
@@ -2644,6 +2902,12 @@ func executeCommand(
             } else if args[i] == "--dismiss-backup" {
                 dismissBackup = true
                 i += 1
+            } else if args[i] == "--check-backup-conv", i + 1 < args.count {
+                let norm = normalizeConvId(args[i + 1])
+                if !norm.isEmpty {
+                    checkBackupConvs.insert(norm)
+                }
+                i += 2
             } else {
                 i += 1
             }
@@ -2671,8 +2935,13 @@ func executeCommand(
         let visibleItems = listSidebarConversations(mw)
         var byId: [String: SidebarConvItem] = [:]
         for it in visibleItems { byId[it.id] = it }
+        let initiallySelectedId = visibleItems.first(where: {
+            let st = isElementOrRowSelected($0.element)
+            return st.btnSelected || st.btnValueSelected || st.parentRowSelected
+        })?.id
 
         var results: [String: BatchConvPollItem] = [:]
+        var switchedForBackupCheck = false
         for cid in convIds {
             var itemOpt = byId[cid]
             if itemOpt == nil {
@@ -2707,10 +2976,32 @@ func executeCommand(
             }
             var hasStop = false
             if isSelected, let mwNow = getMainWindow(axApp) {
-                let (stopRoot, stopDepth) = contentRoot(mwNow, fallbackDepth: 18)
-                hasStop = axFind(stopRoot, maxDepth: stopDepth, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil
-                if dismissBackup && findBackupLimitContinueButton(mwNow) != nil {
-                    backupSkipped = dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0)
+                if !sidebarBusy {
+                    hasStop = findStopButton(mwNow) != nil
+                }
+                let shouldCheckBackup = (dismissBackup || checkBackupConvs.contains(cid)) && !cache.isBackupNegativeCached(key: cid)
+                if shouldCheckBackup {
+                    if let bBtn = findBackupLimitContinueButton(mwNow) {
+                        backupSkipped = dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0, prefoundButton: bBtn)
+                        cache.clearBackupNegativeCache(key: cid)
+                    } else {
+                        cache.setBackupNegativeCache(key: cid)
+                    }
+                }
+            } else if !isSelected && checkBackupConvs.contains(cid) && !sidebarBusy && !cache.isBackupNegativeCached(key: cid) {
+                // 对停滞中的后台未选中槽位短暂切入检查备份上限卡片，及时消弹卡死任务
+                let swRes = pressSidebarConversationWithRetry(axApp, convId: cid, initialItem: item)
+                if swRes.err == .success {
+                    switchedForBackupCheck = true
+                    usleep(80_000)
+                    if let mwNow = getMainWindow(axApp) {
+                        if let bBtn = findBackupLimitContinueButton(mwNow) {
+                            backupSkipped = dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0, prefoundButton: bBtn)
+                            cache.clearBackupNegativeCache(key: cid)
+                        } else {
+                            cache.setBackupNegativeCache(key: cid)
+                        }
+                    }
                 }
             }
             results[cid] = BatchConvPollItem(
@@ -2723,6 +3014,9 @@ func executeCommand(
                 tool_allowed: toolAllowed,
                 backup_skipped: backupSkipped
             )
+        }
+        if switchedForBackupCheck, let origCid = initiallySelectedId, !convIds.contains(origCid) {
+            _ = pressSidebarConversationWithRetry(axApp, convId: origCid)
         }
         _ = restoreSidebarScrollPosition(axApp, scrollBefore: scrollBefore, didScroll: didAnyScroll)
         return JSONResult(ok: true, code: 0, message: "batch-poll 完成", gemini_running: true, batch_results: results)
@@ -3001,9 +3295,53 @@ func executeCommand(
         )
     }
 
+    if cmd == "self-test-folder-button" {
+        var btnDesc = ""
+        var btnHelp = ""
+        var i = 1
+        while i < args.count {
+            if args[i] == "--desc", i + 1 < args.count {
+                btnDesc = args[i + 1]; i += 2
+            } else if args[i] == "--help", i + 1 < args.count {
+                btnHelp = args[i + 1]; i += 2
+            } else {
+                i += 1
+            }
+        }
+        let matched = isFolderMenuButton(desc: btnDesc, help: btnHelp)
+        return JSONResult(
+            ok: true,
+            code: 0,
+            message: matched ? "matched" : "not_matched"
+        )
+    }
+
+    if cmd == "self-test-skip-post-wait-verify" {
+        var firstOk = false
+        var retryOk = false
+        var i = 1
+        while i < args.count {
+            if args[i] == "--first", i + 1 < args.count {
+                firstOk = (args[i + 1] == "1" || args[i + 1] == "true"); i += 2
+            } else if args[i] == "--retry", i + 1 < args.count {
+                retryOk = (args[i + 1] == "1" || args[i + 1] == "true"); i += 2
+            } else {
+                i += 1
+            }
+        }
+        let ok = evaluateSkipPostWaitSubmit(firstVerified: firstOk, retryVerified: retryOk)
+        return JSONResult(
+            ok: ok,
+            code: ok ? 0 : 14,
+            message: ok ? "submitted" : nil,
+            error: ok ? nil : "skip-post-wait 快速校验失败"
+        )
+    }
+
     let trusted = AXIsProcessTrusted()
 
     if cmd == "check" {
+        let noUi = args.contains("--no-ui")
         let installed = FileManager.default.fileExists(atPath: kGeminiAppPath)
         let running = getGeminiApp() != nil
         let activeUserAlias = resolveActiveUserAlias()
@@ -3027,7 +3365,7 @@ func executeCommand(
             )
         }
         var foreignDevice = false
-        if running, let (_, axAppCheck) = resolveGeminiApp(cachedApp: &cachedApp, cachedAXApp: &cachedAXApp, launchIfNeeded: false) {
+        if !noUi && running, let (_, axAppCheck) = resolveGeminiApp(cachedApp: &cachedApp, cachedAXApp: &cachedAXApp, launchIfNeeded: false) {
             foreignDevice = detectAndDismissDeviceChangeAlert(axAppCheck, dismiss: false)
         }
         let okMsg = installed
@@ -3300,7 +3638,8 @@ func executeCommand(
             return r
         }
 
-        let newTaskRes = startNewTask(axApp, mw)
+        let mountBaseForNew = URL(fileURLWithPath: bestRoot).lastPathComponent
+        let newTaskRes = startNewTask(axApp, mw, preserveMountName: mountBaseForNew)
         guard newTaskRes.ok else {
             let r = ensureRestored()
             return JSONResult(ok: false, code: 12, error: newTaskRes.error ?? "未能新建对话或切换到任务模式", prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec)
@@ -3472,7 +3811,8 @@ func executeCommand(
             mountCanonical: resolvedMount,
             preferredConvIds: preferredConvIds,
             excludedConvIds: excludedConvIds,
-            myMachineId: machineId
+            myMachineId: machineId,
+            cache: cache
         )
         if reuse.ok, let cid = reuse.convId {
             selectedConvId = cid
@@ -3488,7 +3828,8 @@ func executeCommand(
                 restoreOutcome = r
                 return r
             }
-            let newTaskRes = startNewTask(axApp, mw)
+            let mountBaseForNew = URL(fileURLWithPath: resolvedMount).lastPathComponent
+            let newTaskRes = startNewTask(axApp, mw, preserveMountName: mountBaseForNew)
             guard newTaskRes.ok else {
                 let r = ensureRestored()
                 return JSONResult(
@@ -3529,7 +3870,7 @@ func executeCommand(
             var mWarn: String? = nil
             var mAvail: [String]? = nil
             if !modelSpec.isEmpty {
-                let sw = switchModelBackground(axApp, targetSpec: modelSpec, allowFallback: !strictModel)
+                let sw = switchModelBackground(axApp, targetSpec: modelSpec, allowFallback: !strictModel, cache: cache)
                 mTier = sw.currentRaw.isEmpty ? nil : sw.currentRaw
                 mName = sw.currentName.isEmpty ? nil : sw.currentName
                 mSwitched = sw.switched
@@ -3635,7 +3976,7 @@ func executeCommand(
         var reuseModelWarn: String? = nil
         var reuseAvailModels: [String]? = nil
         if !modelSpec.isEmpty {
-            let sw = switchModelBackground(axApp, targetSpec: modelSpec, allowFallback: !strictModel)
+            let sw = switchModelBackground(axApp, targetSpec: modelSpec, allowFallback: !strictModel, cache: cache)
             reuseModelTier = sw.currentRaw.isEmpty ? nil : sw.currentRaw
             reuseModelName = sw.currentName.isEmpty ? nil : sw.currentName
             reuseModelSwitched = sw.switched
@@ -3661,7 +4002,7 @@ func executeCommand(
                 )
             }
         } else {
-            let curM = readCurrentModel(axApp)
+            let curM = readCurrentModel(axApp, cache: cache, forceFresh: true)
             if curM.readable {
                 reuseModelTier = curM.rawLabel
                 reuseModelName = curM.cleanName
@@ -4084,8 +4425,7 @@ func executeCommand(
         }
 
         // 切入本件会话后二次核对正文 stop_button，防止侧边栏文案滞后导致向仍在跑的会话发续跑
-        let (stopRootCheck, stopDepthCheck) = contentRoot(wCheck, fallbackDepth: 18)
-        if axFind(stopRootCheck, maxDepth: stopDepthCheck, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil {
+        if findStopButton(wCheck) != nil {
             return finishContinue(JSONResult(
                 ok: true,
                 code: 0,
@@ -4102,9 +4442,10 @@ func executeCommand(
             ))
         }
 
-        if findBackupLimitContinueButton(wCheck) != nil {
-            let skipped = dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0)
+        if let bBtn = findBackupLimitContinueButton(wCheck) {
+            let skipped = dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0, prefoundButton: bBtn)
             if skipped {
+                cache.clearBackupNegativeCache(key: convId)
                 return finishContinue(JSONResult(
                     ok: true,
                     code: 0,
@@ -4123,19 +4464,25 @@ func executeCommand(
             }
         }
 
-        // 防串话护栏：核对目录芯片与正文均含本件 mount_dir 完整路径
-        if !conversationMatchesMountDirAndPath(wCheck, mountCanonical: mountCanonical, allConnected: allConnected, myMachineId: machineId) {
-            return finishContinue(JSONResult(
-                ok: false,
-                code: 13,
-                error: "防串话护栏拦截：会话 \(convId) 正文未包含本件挂载路径 \(mountCanonical) 或目录标签不匹配，拒绝发送续跑提示",
-                mount_dir: mountCanonical,
-                conv_id: convId,
-                conv_found: true,
-                in_progress: false,
-                continued: false,
-                press_fallback_selected: pressFallbackSelected
-            ))
+        // 防串话护栏：核对目录芯片与正文均含本件 mount_dir 完整路径（命中 serve 缓存则跳过全文扫描）
+        let mountBaseContinue = URL(fileURLWithPath: mountCanonical).lastPathComponent
+        let slotCached = cache.isSlotVerified(convId: convId, mountCanonical: mountCanonical, machineId: machineId) &&
+            hasExactFolderChip(wCheck, expectedName: mountBaseContinue)
+        if !slotCached {
+            if !conversationMatchesMountDirAndPath(wCheck, mountCanonical: mountCanonical, allConnected: allConnected, myMachineId: machineId) {
+                return finishContinue(JSONResult(
+                    ok: false,
+                    code: 13,
+                    error: "防串话护栏拦截：会话 \(convId) 正文未包含本件挂载路径 \(mountCanonical) 或目录标签不匹配，拒绝发送续跑提示",
+                    mount_dir: mountCanonical,
+                    conv_id: convId,
+                    conv_found: true,
+                    in_progress: false,
+                    continued: false,
+                    press_fallback_selected: pressFallbackSelected
+                ))
+            }
+            cache.markSlotVerified(convId: convId, mountCanonical: mountCanonical, machineId: machineId)
         }
 
         if !isConversationIdleAndReady(wCheck) {
@@ -4158,7 +4505,7 @@ func executeCommand(
         var contModelWarn: String? = nil
         var contAvailModels: [String]? = nil
         if !modelSpec.isEmpty {
-            let sw = switchModelBackground(axApp, targetSpec: modelSpec, allowFallback: !strictModel)
+            let sw = switchModelBackground(axApp, targetSpec: modelSpec, allowFallback: !strictModel, cache: cache)
             contModelTier = sw.currentRaw.isEmpty ? nil : sw.currentRaw
             contModelName = sw.currentName.isEmpty ? nil : sw.currentName
             contModelSwitched = sw.switched
@@ -4184,7 +4531,7 @@ func executeCommand(
                 ))
             }
         } else {
-            let curM = readCurrentModel(axApp)
+            let curM = readCurrentModel(axApp, cache: cache, forceFresh: true)
             if curM.readable {
                 contModelTier = curM.rawLabel
                 contModelName = curM.cleanName
@@ -4707,13 +5054,14 @@ func executeCommand(
     }
 
     if cmd == "read-model" {
+        let forceFresh = args.contains("--fresh")
         guard let (_, axApp) = resolveGeminiApp(cachedApp: &cachedApp, cachedAXApp: &cachedAXApp, launchIfNeeded: false) else {
             return JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法读取模型档位", model_readable: false)
         }
         guard getMainWindow(axApp) != nil else {
             return JSONResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口，无法读取模型档位", model_readable: false)
         }
-        let cur = readCurrentModel(axApp)
+        let cur = readCurrentModel(axApp, cache: cache, forceFresh: forceFresh)
         if cur.readable {
             return JSONResult(
                 ok: true,
@@ -4755,7 +5103,7 @@ func executeCommand(
             let locked = isScreenLocked()
             return JSONResult(ok: false, code: 11, error: locked ? kScreenLockedError : "Gemini.app 已运行但未能获取主窗口", model_readable: false, model_requested: modelSpec, screen_locked: locked)
         }
-        let sw = switchModelBackground(axApp, targetSpec: modelSpec, allowFallback: !strictModel)
+        let sw = switchModelBackground(axApp, targetSpec: modelSpec, allowFallback: !strictModel, cache: cache)
         return JSONResult(
             ok: sw.ok,
             code: sw.ok ? 0 : 14,
@@ -4802,6 +5150,7 @@ if cliCmd == "dump" {
 if cliCmd == "serve" {
     var cachedApp: NSRunningApplication? = nil
     var cachedAXApp: AXUIElement? = nil
+    let serveCache = ServeSessionCache()
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.withoutEscapingSlashes]
     while let line = readLine(strippingNewline: true) {
@@ -4827,7 +5176,7 @@ if cliCmd == "serve" {
                         }
                         exit(0)
                     }
-                    res = executeCommand(subCmd, argv, cachedApp: &cachedApp, cachedAXApp: &cachedAXApp)
+                    res = executeCommand(subCmd, argv, cachedApp: &cachedApp, cachedAXApp: &cachedAXApp, cache: serveCache)
                 } else {
                     res = JSONResult(ok: false, code: 2, error: "serve request requires non-empty argv")
                 }
@@ -4849,4 +5198,5 @@ if cliCmd == "serve" {
 
 var oneShotApp: NSRunningApplication? = nil
 var oneShotAXApp: AXUIElement? = nil
-emitAndExit(executeCommand(cliCmd, cliArgs, cachedApp: &oneShotApp, cachedAXApp: &oneShotAXApp))
+let oneShotCache = ServeSessionCache()
+emitAndExit(executeCommand(cliCmd, cliArgs, cachedApp: &oneShotApp, cachedAXApp: &oneShotAXApp, cache: oneShotCache))

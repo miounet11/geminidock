@@ -1,9 +1,9 @@
-<!-- GEMINIDOCK_COMMANDS_BEGIN v2.2.0 -->
-# GeminiDock 命令式前缀路由规则 (v2.2.0)
+<!-- GEMINIDOCK_COMMANDS_BEGIN v2.3.0 -->
+# GeminiDock 命令式前缀路由规则 (v2.3.0)
 
 > **核心原则：仅命令式触发，零静默干扰**
 > 普通对话**绝不**自动调用 `gemini-app` MCP，也不会在 Gemini.app 离线/锁屏时干扰主线工作。
-> 仅当用户消息以以下显式前缀开头（支持英文冒号 `:`、中文全角冒号 `：` 或斜杠 `/cmd `）时，才按对应规则调度 `gemini-app` MCP（异步 `submit` + `wait(max_wait_sec=45)` 循环）：
+> 仅当用户消息以以下显式前缀开头（支持英文冒号 `:`、中文全角冒号 `：` 或斜杠 `/cmd `）时，才按对应规则调度 `gemini-app` MCP：
 
 | 用户前缀 | 默认模式 | 默认模型 | 关键参数 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -17,8 +17,9 @@
 
 ## 执行规范（命中以上前缀时必须遵守）
 
-1. **只用异步通道**：一律使用 `gemini-app` MCP 的 `submit`（不要用同步阻塞 `dispatch`），拿到 `task_id` 后用 `wait(task_id=..., max_wait_sec=45, from_offset=...)` 循环拉取增量，直到 `done == true`。
-2. **排队透明反馈**：若 `submit` 返回 `status="queued"`，立即告知用户 `task_id`、当前 `queue_position` 与 `queue_reason`，再继续 `wait` 等待队列自动调度完成，无需手动重试。
+1. **只用异步通道 + 零轮询回收**：一律使用 `gemini-app` MCP 的 `submit`（不要用同步阻塞 `dispatch`），拿到 `task_id` 后优先使用 `wait(task_id=..., wait_mode="until_done", max_wait_sec=45)`（默认满等至终态，不再因中间 delta 提前唤醒）或 `wait_any(task_ids=[...], max_wait_sec=45)`；在支持后台命令的宿主中也可直接运行 `geminidock wait <task_id...> --all --timeout 1800` 单次零轮询回收。
+2. **`conv_id` / `gf:` 仅用于同任务短追问**：建议同会话追问 ≤3–4 轮，跨独立任务禁止继承旧 `conv_id`。
+3. **排队透明反馈**：若 `submit` 返回 `status="queued"`，立即告知用户 `task_id`、当前 `queue_position` 与 `queue_reason`，再继续 `wait` 等待队列自动调度完成，无需手动重试。
 3. **高命中率任务书四要素**：`brief_text` 必须包含：
    - 项目绝对路径与允许读/改的文件范围；
    - 分工禁令：「不要执行 git commit/push，不要运行依赖宿主机 nvm/代理的命令，测试由宿主机执行」；

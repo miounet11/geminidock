@@ -55,7 +55,7 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-SERVER_INFO = {"name": "gemini-app", "version": "2.2.0"}
+SERVER_INFO = {"name": "gemini-app", "version": "2.3.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
@@ -85,15 +85,36 @@ TOOLS = [
     },
     {
         "name": "wait",
-        "description": "有界等待任务产出（默认最多等 45 秒），返回增量文本 delta、当前状态 status、是否结束 done 以及完成后完整 result。",
+        "description": "等待任务完成或流式拉取产出。默认 wait_mode=\"until_done\" 满等至终态或 max_wait_sec 到期，避免中间增量频繁唤醒；传 task_ids 时可并发回收最先完成任务。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "task_id": {"type": "string", "description": "submit 返回的任务 ID"},
+                "task_id": {"type": "string", "description": "submit 返回的任务 ID（与 task_ids 二选一）"},
+                "task_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选：并发任务 ID 列表；传入时等价于 wait_any",
+                },
                 "max_wait_sec": {"type": "number", "description": "单次等待上限（秒，默认 45，建议 <= 50 以避开 60s MCP 超时）", "default": 45},
-                "from_offset": {"type": "number", "description": "上次返回的 next_offset（用于增量拉取），默认 0", "default": 0},
+                "from_offset": {"type": "number", "description": "上次返回的 next_offset（用于 stream 模式增量拉取），默认 0", "default": 0},
+                "wait_mode": {"type": "string", "enum": ["until_done", "stream"], "description": "等待模式：until_done（默认，满等至终态或超时）或 stream（有新增量立即返回）", "default": "until_done"},
+                "wait_for_done": {"type": "boolean", "description": "wait_mode 的布尔兼容项，默认 true（等价于 until_done）", "default": True},
+                "coalesce_ms": {"type": "integer", "description": "stream 模式增量聚合窗口（毫秒），默认 0", "default": 0},
             },
-            "required": ["task_id"],
+            "required": [],
+        },
+    },
+    {
+        "name": "wait_any",
+        "description": "多任务并发回收：零轮询阻塞等待 task_ids 中任一任务完成（或设 wait_all=true 等全部完成）直到 max_wait_sec 到期。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_ids": {"type": "array", "items": {"type": "string"}, "description": "要等待的 task_id 列表"},
+                "max_wait_sec": {"type": "number", "description": "单次等待上限（秒，默认 45）", "default": 45},
+                "wait_all": {"type": "boolean", "description": "是否等全部完成才返回（默认 false，任一完成即返回）", "default": False},
+            },
+            "required": ["task_ids"],
         },
     },
     {
@@ -131,12 +152,13 @@ TOOLS = [
     },
     {
         "name": "prepare_pool",
-        "description": "在已连接的父目录下预建后台复用会话槽位。",
+        "description": "在已连接的父目录下预建后台复用会话槽位（支持 rotate_stale=true 轮换高轮次或大备份旧槽）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "dir": {"type": "string", "description": "已连接的父目录或项目绝对路径"},
                 "count": {"type": "number", "description": "预建槽位数量，默认 2", "default": 2},
+                "rotate_stale": {"type": "boolean", "description": "是否先摘除目标挂载下已标为 stale 的空闲旧槽再重建，默认 false", "default": False},
             },
             "required": ["dir"],
         },
@@ -420,6 +442,8 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
             client = DaemonClient(STATE_DIR)
             if name == "submit":
                 wait_slot = max(0.0, min(45.0, float(args.get("wait_for_slot_sec", 15))))
+                mode_val = str(args.get("mode", "default"))
+                no_res_val = bool(args["no_reserve"]) if "no_reserve" in args else (mode_val == "plan")
                 res_obj = client.call(
                     "submit_task",
                     {
@@ -427,9 +451,9 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                         "brief_text": args["brief_text"],
                         "conv_id": str(args.get("conv_id") or ""),
                         "timeout": float(args.get("timeout", 15)),
-                        "mode": str(args.get("mode", "default")),
+                        "mode": mode_val,
                         "clean_repo": bool(args.get("clean_repo", True)),
-                        "no_reserve": bool(args.get("no_reserve", False)),
+                        "no_reserve": no_res_val,
                         "model": str(args.get("model") or ""),
                         "wait_for_slot_sec": wait_slot,
                         "allow_folder_menu": bool(args.get("allow_folder_menu", False)),
@@ -442,14 +466,42 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                 )
                 res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
             elif name == "wait":
-                res_obj = client.call(
-                    "wait_task",
-                    {
+                max_w = float(args.get("max_wait_sec", 45))
+                if args.get("task_ids"):
+                    res_obj = client.call(
+                        "wait_any",
+                        {
+                            "task_ids": list(args["task_ids"]),
+                            "max_wait_sec": max_w,
+                            "wait_all": bool(args.get("wait_all", False)),
+                        },
+                        timeout_sec=max_w + 15.0,
+                    )
+                elif args.get("task_id"):
+                    wait_payload: dict[str, Any] = {
                         "task_id": args["task_id"],
-                        "max_wait_sec": float(args.get("max_wait_sec", 45)),
+                        "max_wait_sec": max_w,
                         "from_offset": int(args.get("from_offset", 0)),
+                        "coalesce_ms": int(args.get("coalesce_ms", 0)),
+                    }
+                    if "wait_mode" in args:
+                        wait_payload["wait_mode"] = str(args["wait_mode"])
+                    if "wait_for_done" in args:
+                        wait_payload["wait_for_done"] = bool(args["wait_for_done"])
+                    res_obj = client.call("wait_task", wait_payload, timeout_sec=max_w + 15.0)
+                else:
+                    res_obj = {"ok": False, "code": 2, "error": "task_id or task_ids is required"}
+                res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
+            elif name == "wait_any":
+                max_w = float(args.get("max_wait_sec", 45))
+                res_obj = client.call(
+                    "wait_any",
+                    {
+                        "task_ids": list(args.get("task_ids") or []),
+                        "max_wait_sec": max_w,
+                        "wait_all": bool(args.get("wait_all", False)),
                     },
-                    timeout_sec=float(args.get("max_wait_sec", 45)) + 15.0,
+                    timeout_sec=max_w + 15.0,
                 )
                 res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
             elif name == "steer":
@@ -482,7 +534,11 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
             elif name == "prepare_pool":
                 res_obj = client.call(
                     "prepare_pool",
-                    {"dir": args["dir"], "count": int(args.get("count", 2))},
+                    {
+                        "dir": args["dir"],
+                        "count": int(args.get("count", 2)),
+                        "rotate_stale": bool(args.get("rotate_stale", False)),
+                    },
                     timeout_sec=120.0,
                 )
                 res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
@@ -497,13 +553,15 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                 res_obj = client.call("release_slot", {"conv_id": str(args["conv_id"])}, timeout_sec=10.0)
                 res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
             elif name == "dispatch":
+                mode_val = str(args.get("mode", "default"))
+                no_res_val = bool(args["no_reserve"]) if "no_reserve" in args else (mode_val == "plan")
                 res = _run_daemon_dispatch(
                     args["dir"],
                     args["brief_text"],
                     float(args.get("timeout", 15)),
-                    mode=str(args.get("mode", "default")),
+                    mode=mode_val,
                     clean_repo=bool(args.get("clean_repo", True)),
-                    no_reserve=bool(args.get("no_reserve", False)),
+                    no_reserve=no_res_val,
                     model=str(args.get("model") or ""),
                     queue_if_busy=bool(args.get("queue_if_busy", True)),
                     priority=int(args.get("priority", 5)),
@@ -519,6 +577,9 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                     clean_repo=bool(args.get("clean_repo", True)),
                     no_reserve=bool(args.get("no_reserve", False)),
                     model=str(args.get("model") or ""),
+                    queue_if_busy=bool(args.get("queue_if_busy", True)),
+                    priority=int(args.get("priority", 5)),
+                    serialize_repo_writes=bool(args.get("serialize_repo_writes", True)),
                     progress_token=progress_token,
                 )
             elif name == "status":

@@ -1140,6 +1140,52 @@ def run_helper_json(args: list[str], timeout_sec: float | None = None) -> tuple[
     return res.returncode, data
 
 
+def _use_daemon() -> bool:
+    return os.environ.get("GEMINI_APP_RUN_NO_DAEMON", "0") != "1"
+
+
+def _daemon_client():
+    if str(SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPT_DIR))
+    from geminidockd import DaemonClient  # noqa: PLC0415
+    return DaemonClient(STATE_DIR)
+
+
+def _ensure_git_info_exclude(project_dir: Path, pattern: str = ".gemini-task/") -> bool:
+    try:
+        cur = project_dir.resolve()
+        git_entry: Path | None = None
+        for parent in [cur, *cur.parents]:
+            cand = parent / ".git"
+            if cand.exists():
+                git_entry = cand
+                break
+        if git_entry is None:
+            return False
+        if git_entry.is_dir():
+            git_dir = git_entry
+        elif git_entry.is_file():
+            raw = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+            if not raw.lower().startswith("gitdir:"):
+                return False
+            gd_raw = raw.split(":", 1)[1].strip()
+            gd_path = Path(gd_raw)
+            git_dir = gd_path if gd_path.is_absolute() else (git_entry.parent / gd_raw).resolve()
+        else:
+            return False
+        exclude_file = git_dir / "info" / "exclude"
+        exclude_file.parent.mkdir(parents=True, exist_ok=True)
+        existing = exclude_file.read_text(encoding="utf-8", errors="ignore") if exclude_file.is_file() else ""
+        if pattern in [ln.strip() for ln in existing.splitlines()]:
+            return True
+        prefix = "" if (not existing or existing.endswith("\n")) else "\n"
+        with exclude_file.open("a", encoding="utf-8") as f:
+            f.write(f"{prefix}{pattern}\n")
+        return True
+    except OSError:
+        return False
+
+
 def create_task_dir(
     project_dir: Path,
     mount_dir: str = "",
@@ -1156,6 +1202,8 @@ def create_task_dir(
         task_root = Path(mode).expanduser().resolve()
     else:
         task_root = project_dir / ".gemini-task"
+        if mode == "mount":
+            _ensure_git_info_exclude(project_dir, ".gemini-task/")
     task_root.mkdir(parents=True, exist_ok=True)
     candidate = base
     idx = 1
@@ -1603,6 +1651,7 @@ def pool_candidates_for_mount(
     pool: dict,
     mount_dir: str,
     allow_reserved_fallback: bool = False,
+    allow_cooldown: bool = False,
 ) -> tuple[list[str], list[str]]:
     """返回 (preferred_idle_conv_ids, excluded_conv_ids)。
     - preferred: 属于 mount_dir、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
@@ -1612,8 +1661,10 @@ def pool_candidates_for_mount(
     mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
     unfinished_convs = _latest_task_unfinished_conv_ids()
     now = time.time()
+    cooldown_sec = max(1.0, float(os.environ.get("GEMINI_DOCK_FAILED_SLOT_COOLDOWN_SEC", 180.0)))
     preferred = []
     reserved_idle = []
+    cooldown_idle = []
     excluded = []
     convs = pool.get("conversations", {})
     for cid, entry in convs.items():
@@ -1627,8 +1678,19 @@ def pool_candidates_for_mount(
             continue
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "")
+        last_used = float(entry.get("last_used_ts") or 0.0)
         if last_done is False or (last_outcome and last_outcome != "done") or (last_done is None and cid in unfinished_convs):
-            excluded.append(cid)
+            if (
+                allow_cooldown
+                and mount_canon
+                and emount == mount_canon
+                and last_outcome not in ("needs_attention", "lost")
+                and last_used > 0
+                and (now - last_used) >= cooldown_sec
+            ):
+                cooldown_idle.append((last_used, int(entry.get("turns") or 0), cid))
+            else:
+                excluded.append(cid)
             continue
         try:
             reserved_until = float(entry.get("reserved_until") or 0.0)
@@ -1645,12 +1707,25 @@ def pool_candidates_for_mount(
         elif emount and mount_canon and emount != mount_canon:
             excluded.append(cid)
     preferred.sort(key=lambda x: (x[0], x[1], x[2]))
-    if preferred or not allow_reserved_fallback:
+    if preferred:
         for _, _, rcid in reserved_idle:
             excluded.append(rcid)
+        for _, _, ccid in cooldown_idle:
+            excluded.append(ccid)
         return [x[2] for x in preferred], sorted(set(excluded))
-    reserved_idle.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [x[2] for x in reserved_idle], sorted(set(excluded))
+    if allow_reserved_fallback and reserved_idle:
+        for _, _, ccid in cooldown_idle:
+            excluded.append(ccid)
+        reserved_idle.sort(key=lambda x: (x[0], x[1], x[2]))
+        return [x[2] for x in reserved_idle], sorted(set(excluded))
+    if allow_cooldown and cooldown_idle:
+        cooldown_idle.sort(key=lambda x: (x[0], x[1], x[2]))
+        return [x[2] for x in cooldown_idle], sorted(set(excluded))
+    for _, _, rcid in reserved_idle:
+        excluded.append(rcid)
+    for _, _, ccid in cooldown_idle:
+        excluded.append(ccid)
+    return [], sorted(set(excluded))
 
 
 def find_ancestor_pool_candidates(
@@ -1659,6 +1734,7 @@ def find_ancestor_pool_candidates(
     exact_mount: str,
     connected_folders: list[str],
     allow_reserved_fallback: bool = False,
+    allow_cooldown: bool = False,
 ) -> tuple[str, list[str], list[str]]:
     """当目标目录（或其精确挂载）无空闲槽位时，按最深优先查找已连接的祖先目录暖槽。
     返回 (ancestor_mount, preferred_convs, excluded_convs)；未找到时 ancestor_mount 为 ""。
@@ -1674,7 +1750,7 @@ def find_ancestor_pool_candidates(
             ancestors.append(rc)
     ancestors.sort(key=len, reverse=True)
     for anc in ancestors:
-        pref, excl = pool_candidates_for_mount(pool, anc, allow_reserved_fallback=allow_reserved_fallback)
+        pref, excl = pool_candidates_for_mount(pool, anc, allow_reserved_fallback=allow_reserved_fallback, allow_cooldown=allow_cooldown)
         if pref:
             return anc, pref, excl
     return "", [], []
@@ -1843,7 +1919,14 @@ def fmt_duration(sec: float) -> str:
 
 
 def cmd_check(_args) -> int:
-    code, data = run_helper_json(["check"])
+    if _use_daemon():
+        try:
+            data = _daemon_client().call("health", {}, timeout_sec=20.0)
+            code = int(data.get("code", 0 if data.get("ok") else 1))
+        except Exception:
+            code, data = run_helper_json(["check"])
+    else:
+        code, data = run_helper_json(["check"])
     if data.get("ok"):
         print(data.get("message", "状态正常"))
         print("  辅助功能权限: 已授权")
@@ -2134,7 +2217,14 @@ def cmd_resolve_mount(args) -> int:
         eprint("错误：resolve-mount 必须指定 --dir <项目文件夹>")
         return 2
     target = Path(args.dir).expanduser().resolve()
-    code, data = run_helper_json(["resolve-mount", "--dir", str(target)])
+    if _use_daemon():
+        try:
+            data = _daemon_client().call("resolve_mount", {"dir": str(target)}, timeout_sec=15.0)
+            code = int(data.get("code", 0 if data.get("ok") else 1))
+        except Exception:
+            code, data = run_helper_json(["resolve-mount", "--dir", str(target)])
+    else:
+        code, data = run_helper_json(["resolve-mount", "--dir", str(target)])
     if args.json:
         print(json.dumps(data, ensure_ascii=False))
         return code
@@ -2212,10 +2302,20 @@ def cmd_setup_roots(args) -> int:
 
 def cmd_pool_status(_args) -> int:
     ensure_state_dirs()
-    with fair_lock("pool-status", LOCK_PRIORITY_HIGH):
-        pool = load_pool()
-        if reap_dead_pool_leases(pool):
-            save_pool(pool)
+    if _use_daemon():
+        try:
+            res = _daemon_client().call("pool_status", {}, timeout_sec=15.0)
+            pool = {"conversations": res.get("conversations") or {}}
+        except Exception:
+            with fair_lock("pool-status", LOCK_PRIORITY_HIGH):
+                pool = load_pool()
+                if reap_dead_pool_leases(pool):
+                    save_pool(pool)
+    else:
+        with fair_lock("pool-status", LOCK_PRIORITY_HIGH):
+            pool = load_pool()
+            if reap_dead_pool_leases(pool):
+                save_pool(pool)
     convs = pool.get("conversations", {})
     if not convs:
         print("当前会话复用池为空（首次派活会自动发现已挂载父目录的空闲历史会话，或运行 prepare-pool --dir <父目录> 预建）。")
@@ -2254,7 +2354,19 @@ def cmd_pool_free(args) -> int:
         eprint("错误：pool-free 必须指定 --dir <项目文件夹>")
         return 2
     target = Path(args.dir).expanduser().resolve()
-    res_code, res_mount = run_helper_json(["resolve-mount", "--dir", str(target)])
+    if _use_daemon():
+        try:
+            client = _daemon_client()
+            res_mount = client.call("resolve_mount", {"dir": str(target)}, timeout_sec=15.0)
+            res_code = int(res_mount.get("code", 0 if res_mount.get("ok") else 1))
+            ps = client.call("pool_status", {}, timeout_sec=15.0)
+            pool = {"conversations": ps.get("conversations") or {}}
+        except Exception:
+            res_code, res_mount = run_helper_json(["resolve-mount", "--dir", str(target)])
+            pool = load_pool()
+    else:
+        res_code, res_mount = run_helper_json(["resolve-mount", "--dir", str(target)])
+        pool = load_pool()
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
     mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
@@ -2276,7 +2388,6 @@ def cmd_pool_free(args) -> int:
             print(f"idle=0 total=0 mount=(未连接) target={target}")
         return 1
 
-    pool = load_pool()
     preferred, _ = pool_candidates_for_mount(pool, mount_canon)
     convs = pool.get("conversations", {})
     busy_count = 0
@@ -2317,7 +2428,24 @@ def cmd_prepare_pool(args) -> int:
         eprint(f"错误：目录不存在或不是文件夹：{target}")
         return 2
     count = max(1, int(args.count or 1))
+    rotate_stale = bool(getattr(args, "rotate_stale", False))
     ensure_state_dirs()
+    if _use_daemon():
+        try:
+            res = _daemon_client().call(
+                "prepare_pool",
+                {"dir": str(target), "count": count, "rotate_stale": rotate_stale},
+                timeout_sec=120.0,
+            )
+            if not res.get("ok"):
+                code = int(res.get("code") or 13)
+                eprint(f"预建槽位失败（退出码 {code}）：{res.get('error', '未知错误')}")
+                return code
+            for idx, item in enumerate(res.get("created") or [], start=1):
+                print(f"[gemini-app-run] 槽位 {idx}/{count} 就绪：conv={item.get('conv_id') or '(待发现)'} mount={item.get('mount_dir')}")
+            return 0
+        except Exception as exc:
+            eprint(f"[gemini-app-run] 警告：daemon prepare_pool 调用异常，回落直连：{exc}")
     mid = resolve_machine_id()
     created = 0
     for idx in range(count):
@@ -2422,6 +2550,106 @@ def cmd_status(args) -> int:
     return 0
 
 
+def _cmd_run_via_daemon(args, project_dir: Path, brief_text: str) -> int:
+    import threading
+    client = _daemon_client()
+    task_root_opt = (getattr(args, "task_root", None) or "").strip()
+    clean_repo = (task_root_opt == "mount") or (task_root_opt == "")
+    run_mode = (getattr(args, "mode", None) or "default").strip()
+    no_reserve = bool(getattr(args, "no_reserve", False)) or (run_mode == "plan")
+    line_name = (getattr(args, "line", None) or "").strip()
+    app_tag = (getattr(args, "app_tag", None) or "").strip()
+    conv_title = (getattr(args, "conv_title", None) or "").strip()[:MAX_CONV_TITLE_CHARS]
+    if not conv_title and line_name:
+        brief_path_arg = getattr(args, "brief", None)
+        title_stem = Path(brief_path_arg).stem if brief_path_arg else "task"
+        conv_title = format_conv_title(line_name, title_stem, app_tag or "0000")
+    payload = {
+        "dir": str(project_dir),
+        "brief_text": brief_text,
+        "conv_id": normalize_conv_id(getattr(args, "conv_id", None) or ""),
+        "timeout": float(args.timeout),
+        "mode": run_mode,
+        "clean_repo": clean_repo,
+        "task_root": task_root_opt,
+        "no_reserve": no_reserve,
+        "model": (getattr(args, "model", None) or "").strip(),
+        "strict_model": bool(getattr(args, "strict_model", False)),
+        "allow_folder_menu": bool(getattr(args, "allow_folder_menu", False) or os.environ.get("GEMINI_APP_RUN_ALLOW_FOLDER_MENU") == "1"),
+        "queue_if_busy": True,
+        "wait_for_slot_sec": 2.0,
+        "quality_gate": bool(getattr(args, "quality_gate", False)),
+        "conv_title": conv_title,
+        "app_tag": app_tag,
+    }
+    sub = client.call("submit_task", payload, timeout_sec=60.0)
+    if not sub.get("ok"):
+        code = int(sub.get("code") or 13)
+        eprint(f"派发失败（退出码 {code}）：{sub.get('error', '未知错误')}")
+        return code
+    task_id = str(sub["task_id"])
+    result_path = str(sub.get("result_path") or "")
+    eprint(f"[gemini-app-run] 任务 {task_id} 已通过 geminidockd 派发（状态={sub.get('status')}），等待结果 {result_path}...")
+
+    cancelled_by_sig = False
+    def _on_sig(signum, _frame):
+        nonlocal cancelled_by_sig
+        cancelled_by_sig = True
+        try:
+            client.call("cancel_task", {"task_id": task_id}, timeout_sec=10.0, auto_start=False)
+        except Exception:
+            pass
+        eprint(f"\n已中断任务 {task_id}（信号 {signum}）")
+        sys.exit(130)
+
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    steer_file_raw = (getattr(args, "steer_file", None) or os.environ.get("GEMINI_APP_STEER_FILE", "")).strip()
+    stop_steer = threading.Event()
+    if steer_file_raw:
+        steer_path = Path(steer_file_raw)
+        def _steer_watch():
+            cnt = 0
+            while not stop_steer.is_set():
+                if steer_path.is_file():
+                    try:
+                        msg = steer_path.read_text(encoding="utf-8", errors="replace").strip()
+                        steer_path.replace(steer_path.with_name(f"{steer_path.name}.{cnt + 1}.done"))
+                    except OSError:
+                        msg = ""
+                    if msg:
+                        cnt += 1
+                        try:
+                            client.call("steer_task", {"task_id": task_id, "message": msg}, timeout_sec=25.0, auto_start=False)
+                        except Exception:
+                            pass
+                stop_steer.wait(timeout=0.5)
+        threading.Thread(target=_steer_watch, daemon=True).start()
+
+    final_ev: dict = {}
+    def _on_ev(ev: dict):
+        nonlocal final_ev
+        if ev.get("event") in ("done", "error", "cancelled"):
+            final_ev = ev
+
+    try:
+        client.subscribe_task(task_id, _on_ev, auto_start=False)
+    finally:
+        stop_steer.set()
+
+    if final_ev.get("event") == "done":
+        rp = str(final_ev.get("result_path") or result_path)
+        eprint(f"[gemini-app-run] 任务 {task_id} 完成，耗时 {final_ev.get('elapsed_sec', 0)}s。")
+        print(rp)
+        return 0
+    if cancelled_by_sig or final_ev.get("event") == "cancelled":
+        return 130
+    ec = int(final_ev.get("exit_code") or 14)
+    eprint(f"错误（退出码 {ec}）：{final_ev.get('error') or '任务失败'}")
+    return ec
+
+
 def cmd_run(args) -> int:
     ensure_state_dirs()
 
@@ -2438,6 +2666,8 @@ def cmd_run(args) -> int:
             eprint(f"错误：任务书文件不存在：{brief_src}")
             return 2
 
+    if args.timeout is None:
+        args.timeout = DEFAULT_TIMEOUT_MIN
     if args.timeout <= 0:
         eprint("错误：--timeout 必须大于 0（单位：分钟）")
         return 2
@@ -2445,6 +2675,9 @@ def cmd_run(args) -> int:
     allow_open_panel = bool(
         args.allow_open_panel or os.environ.get("GEMINI_APP_RUN_ALLOW_OPEN_PANEL") == "1"
     )
+    if _use_daemon() and not allow_open_panel:
+        txt = brief_text_arg if brief_text_arg else brief_src.read_text(encoding="utf-8", errors="replace")
+        return _cmd_run_via_daemon(args, project_dir, txt)
     allow_folder_menu = bool(
         args.allow_folder_menu or os.environ.get("GEMINI_APP_RUN_ALLOW_FOLDER_MENU") == "1"
     )
@@ -2688,6 +2921,7 @@ def cmd_run(args) -> int:
                             prev_turns = int(prev_entry.get("turns") or 0)
                             convs[target_conv_id] = {
                                 "mount_dir": actual_mount_now,
+                                "machine_id": mid,
                                 "status": "busy",
                                 "busy_pid": my_pid,
                                 "task_id": task_id,
@@ -2894,6 +3128,7 @@ def cmd_run(args) -> int:
                             prev_turns = int((convs.get(cid) or {}).get("turns") or 0)
                             convs[cid] = {
                                 "mount_dir": actual_mount_now,
+                                "machine_id": mid,
                                 "status": "busy",
                                 "busy_pid": my_pid,
                                 "task_id": task_id,
@@ -3196,12 +3431,13 @@ def cmd_run(args) -> int:
 
             if now - last_backup_check_ts >= backup_check_sec:
                 last_backup_check_ts = now
-                skipped_late, _ = try_dismiss_backup_prompt_nonblocking()
-                if skipped_late:
-                    state["backup_skipped"] = True
-                    state["backup_skipped_count"] = int(state.get("backup_skipped_count", 0)) + 1
-                    save_state(state_file, state)
-                    eprint(f"[gemini-app-run] 任务 {task_id} 等待期间检测到备份上限提示，已后台点击「继续」跳过备份。")
+                if not (STATE_DIR / "daemon.sock").exists():
+                    skipped_late, _ = try_dismiss_backup_prompt_nonblocking()
+                    if skipped_late:
+                        state["backup_skipped"] = True
+                        state["backup_skipped_count"] = int(state.get("backup_skipped_count", 0)) + 1
+                        save_state(state_file, state)
+                        eprint(f"[gemini-app-run] 任务 {task_id} 等待期间检测到备份上限提示，已后台点击「继续」跳过备份。")
 
             if active_conv_id and now - last_continue_check_ts >= continue_check_sec:
                 last_continue_check_ts = now
@@ -3527,6 +3763,14 @@ def cmd_release_slot(args) -> int:
         eprint("错误：release-slot 需要 --conv-id <会话ID> 或 --all-failed / --all-reserved")
         return 2
     ensure_state_dirs()
+    if _use_daemon():
+        try:
+            target_cid = "all_reserved" if (all_reserved or raw_cid == "all_reserved") else ("all_failed" if (all_failed or raw_cid == "all_failed") else raw_cid)
+            res = _daemon_client().call("release_slot", {"conv_id": target_cid}, timeout_sec=15.0)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if res.get("ok") else 1
+        except Exception:
+            pass
     if all_failed or all_reserved or raw_cid in ("all_failed", "all_reserved"):
         mode_tag = "all_reserved" if (all_reserved or raw_cid == "all_reserved") else "all_failed"
         released_ids: list[str] = []
@@ -3575,6 +3819,21 @@ def cmd_release_slot(args) -> int:
 
 def cmd_set_model(args) -> int:
     target = (getattr(args, "model", None) or "").strip()
+    if _use_daemon():
+        try:
+            if not target:
+                data = _daemon_client().call("read_model", {}, timeout_sec=10.0)
+                print(json.dumps(data, ensure_ascii=False))
+                return 0 if data.get("model_readable") else 1
+            data = _daemon_client().call(
+                "set_model",
+                {"model": target, "strict_model": bool(getattr(args, "strict_model", False))},
+                timeout_sec=25.0,
+            )
+            print(json.dumps(data, ensure_ascii=False))
+            return 0 if data.get("ok") else int(data.get("code") or 14)
+        except Exception:
+            pass
     if not target:
         info = probe_model_tier()
         print(json.dumps(info, ensure_ascii=False))
@@ -3589,6 +3848,98 @@ def cmd_set_model(args) -> int:
     return 0 if (code == 0 and data.get("ok")) else (code or 14)
 
 
+def cmd_wait(args) -> int:
+    task_ids = [t.strip() for t in (getattr(args, "roots", None) or []) if t.strip()]
+    if not task_ids:
+        eprint("错误：wait 需要至少一个 task_id，例如 `geminidock wait <task_id...> [--any|--all] [--timeout 1800]`")
+        return 2
+    wait_all = bool(getattr(args, "all", False))
+    if not wait_all and not bool(getattr(args, "any", False)) and len(task_ids) == 1:
+        wait_all = True
+    timeout_sec = 1800.0 if args.timeout is None else max(0.1, float(args.timeout))
+    deadline = time.monotonic() + timeout_sec
+    client = _daemon_client()
+    client.ensure_running()
+
+    results: dict[str, dict] = {}
+    pending = set(task_ids)
+    while pending:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            out = {"ok": False, "code": 124, "timeout": True, "completed": list(results.values()), "pending": sorted(pending)}
+            if args.json:
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            else:
+                eprint(f"等待超时（{timeout_sec:.0f}s），未完成任务：{', '.join(sorted(pending))}")
+            return 124
+        slice_wait = min(rem, 45.0)
+        res = client.call(
+            "wait_any",
+            {"task_ids": sorted(pending), "max_wait_sec": slice_wait, "wait_all": wait_all},
+            timeout_sec=slice_wait + 15.0,
+        )
+        for item in res.get("completed") or []:
+            tid = str(item.get("task_id") or "")
+            if tid:
+                results[tid] = item
+                pending.discard(tid)
+        if not wait_all and results:
+            break
+
+    ordered = [results[tid] for tid in task_ids if tid in results]
+    first = ordered[0] if ordered else {}
+    all_ok = all(item.get("status") == "done" for item in ordered)
+    exit_code = 0 if all_ok else int(next((item.get("exit_code") or 14 for item in ordered if item.get("status") != "done"), 14))
+    if args.json:
+        payload = first if len(task_ids) == 1 else {"ok": all_ok, "completed": ordered, "pending": sorted(pending)}
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        for item in ordered:
+            print(
+                f"[{item.get('task_id')}] status={item.get('status')} "
+                f"elapsed={item.get('elapsed_sec')}s result_path={item.get('result_path')}"
+            )
+    return exit_code
+
+
+def cmd_gc(args) -> int:
+    keep_days = max(0.0, float(getattr(args, "keep_days", 7.0)))
+    target_dir = (getattr(args, "dir", None) or "").strip()
+    dry_run = bool(getattr(args, "dry_run", False))
+    if _use_daemon():
+        try:
+            res = _daemon_client().call(
+                "gc_state",
+                {"keep_days": keep_days, "dir": target_dir, "dry_run": dry_run},
+                timeout_sec=30.0,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                tag = "[dry-run] " if dry_run else ""
+                print(f"{tag}已清理任务状态文件 {res.get('removed_task_files', 0)} 个，交接目录 {res.get('removed_task_dirs', 0)} 个（保留 {keep_days} 天内）。")
+            return 0 if res.get("ok") else 1
+        except Exception:
+            pass
+    cutoff = time.time() - keep_days * 86400.0
+    removed_files = 0
+    if TASKS_DIR.is_dir():
+        for sf in TASKS_DIR.glob("*.json"):
+            try:
+                if sf.stat().st_mtime < cutoff:
+                    removed_files += 1
+                    if not dry_run:
+                        sf.unlink()
+            except OSError:
+                pass
+    payload = {"ok": True, "dry_run": dry_run, "keep_days": keep_days, "removed_task_files": removed_files, "removed_task_dirs": 0}
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"已清理任务状态文件 {removed_files} 个。")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gemini-app-run",
@@ -3597,10 +3948,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "release-slot", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "set-model"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / release-slot / dismiss-backup-prompt / conv-health / rename-conv / read-model / set-model",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "release-slot", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "set-model", "wait", "gc"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / release-slot / dismiss-backup-prompt / conv-health / rename-conv / read-model / set-model / wait / gc",
     )
-    p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
+    p.add_argument("roots", nargs="*", help="配合 setup-roots 或 wait 使用，传入目录或 task_id 列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
     p.add_argument("--brief-text", default="", help="直接传入任务书正文内容（与 --brief 二选一）")
@@ -3619,9 +3970,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--steer-file", help="中途插话信号文件路径（steer --now 写入，由本进程消费并停+发新指令）")
     p.add_argument("--quality-gate", action="store_true", help="启用交回自检与自动追问（最多 2 轮，仍不达标降级为 partial）")
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
+    p.add_argument("--rotate-stale", action="store_true", help="配合 prepare-pool 使用，先摘除目标挂载下已标为 stale 的旧槽再新建")
+    p.add_argument("--any", action="store_true", help="配合 wait 使用，任一任务完成即返回")
+    p.add_argument("--keep-days", type=float, default=7.0, help="配合 gc 使用，保留最近多少天的任务状态与交接目录（默认 7）")
+    p.add_argument("--dry-run", action="store_true", help="配合 gc 使用，仅预览不删除")
     p.add_argument("--wait-sec", type=float, default=None, help="配合 connect-folder / setup-roots 使用，等待用户在官方选择框完成授权的秒数（默认 120）")
     p.add_argument("--check-only", action="store_true", help="配合 connect-folder / setup-roots 使用，仅检查是否已关联，不唤起选择器")
-    p.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_MIN, help="等待 result.md 末行 DONE 的超时时间（单位：分钟，默认 15）")
+    p.add_argument("--timeout", type=float, default=None, help="等待超时（派发任务默认 15 分钟；wait 子命令默认 1800 秒）")
     p.add_argument("--poll", type=float, default=DEFAULT_POLL_SEC, help="轮询 result.md 的间隔秒数（默认 2）")
     p.add_argument("--allow-folder-menu", action="store_true", help="无空闲已挂载会话时显式允许弹出文件夹菜单新建槽位（默认禁止，保证零浮窗零抢焦点）")
     p.add_argument("--allow-open-panel", action="store_true", help="兼容旧参数：透传给 helper")
@@ -3669,11 +4024,22 @@ def main() -> int:
         print(json.dumps(r_resp, ensure_ascii=False))
         return 0 if (r_code == 0 and r_resp.get("ok")) else (r_code or 14)
     if args.command == "read-model":
+        if _use_daemon():
+            try:
+                info = _daemon_client().call("read_model", {}, timeout_sec=10.0)
+                print(json.dumps(info, ensure_ascii=False))
+                return 0 if info.get("model_readable") else 1
+            except Exception:
+                pass
         info = probe_model_tier()
         print(json.dumps(info, ensure_ascii=False))
         return 0 if info.get("model_readable") else 1
     if args.command == "set-model":
         return cmd_set_model(args)
+    if args.command == "wait":
+        return cmd_wait(args)
+    if args.command == "gc":
+        return cmd_gc(args)
     if args.command == "conv-activity":
         cid_norm = normalize_conv_id(args.conv_id or "")
         if not cid_norm:

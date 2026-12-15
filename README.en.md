@@ -9,7 +9,7 @@
 [![MCP Ready](https://img.shields.io/badge/MCP-Stdio%20Server-10B981)](docs/agents.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Turn the native macOS **`/Applications/Gemini.app` (Task Mode)** into a zero-popup background CLI, persistent Unix-socket daemon (`geminidockd`), **native ACP v1 server (`geminidock-acp`)**, and **async 11-tool MCP v2** subagent — so **Antigravity**, **Codex (CLI & ChatGPT Desktop)**, **Claude Code**, **Cursor**, **Clavue**, **Grok Build**, or **OpenClaw** can delegate coding, testing, docs, and repo research to Gemini App in the background, switch models (`Carbon`/`Neon`/`Hydrogen`/`strongest`), stream progress, and follow up inside the same conversation without stealing focus.
+Turn the native macOS **`/Applications/Gemini.app` (Task Mode)** into a zero-popup background CLI, persistent Unix-socket daemon (`geminidockd`), **native ACP v1 server (`geminidock-acp`)**, and **async 12-tool MCP v2** subagent — so **Antigravity**, **Codex (CLI & ChatGPT Desktop)**, **Claude Code**, **Cursor**, **Clavue**, **Grok Build**, or **OpenClaw** can delegate coding, testing, docs, and repo research to Gemini App in the background, switch models (`Carbon`/`Neon`/`Hydrogen`/`strongest`), stream progress, and follow up inside the same conversation without stealing focus.
 
 > [!IMPORTANT]
 > **Platform Requirements**: Because Google's official `/Applications/Gemini.app` is an `arm64`-only macOS 15+ app, GeminiDock **only supports Apple Silicon Macs (M1–M4+) running macOS 15 (Sequoia)+**. Intel Macs and Windows are not supported (Windows users can look at Gemini Web-based workflows such as [GemLatch](https://github.com/DicSeek/gemlatch)).
@@ -49,7 +49,7 @@ geminidock prepare-pool --dir ~/dev --count 3
 bash scripts/doctor.sh
 ```
 
-Restart your host app (`⌘Q` and reopen) to load the `gemini-app` MCP v2.2.0 tools (`submit` with `queue_if_busy`/`priority`/`serialize_repo_writes`, `wait`, `steer`, `cancel`, `pool_status`, `prepare_pool`, `set_model`, `release_slot`, `dispatch`, `followup`, `status`), command-prefix global rules (`gp:`, `gr:`, `g:`, `g[carbon]:`, `gf:`, `gs:`), multi-Mac `machine_id` slot isolation, and two-stage autonomous model switching, or probe the native Clavue ACP peer via `clavue acp-fleet probe --peer gemini-desktop`. For multi-Mac Grok Build upgrades, see [docs/multi-mac-prompt.md](docs/multi-mac-prompt.md).
+Restart your host app (`⌘Q` and reopen) to load the `gemini-app` MCP v2.3.0 tools (`submit` with `queue_if_busy`/`priority`/`serialize_repo_writes`, `wait` with `until_done` default, `wait_any`, `steer`, `cancel`, `pool_status`, `prepare_pool` with `rotate_stale`, `set_model`, `release_slot`, `dispatch`, `followup`, `status`), zero-polling `geminidock wait` / `geminidock gc` CLI, command-prefix global rules (`gp:`, `gr:`, `g:`, `g[carbon]:`, `gf:`, `gs:`), multi-Mac `machine_id` slot isolation, and two-stage autonomous model switching, or probe the native Clavue ACP peer via `clavue acp-fleet probe --peer gemini-desktop`. For multi-Mac Grok Build upgrades, see [docs/multi-mac-prompt.md](docs/multi-mac-prompt.md).
 
 ---
 
