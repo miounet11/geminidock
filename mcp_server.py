@@ -55,7 +55,7 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-SERVER_INFO = {"name": "gemini-app", "version": "2.0.0"}
+SERVER_INFO = {"name": "gemini-app", "version": "2.2.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
@@ -66,11 +66,18 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
-                "brief_text": {"type": "string", "description": "任务书正文内容"},
-                "conv_id": {"type": "string", "description": "可选：已有会话 ID（传入则在同一对话追问）", "default": ""},
+                "brief_text": {"type": "string", "description": "任务书正文内容（首行含 [重]/[方案] 且未传 model 时自动切最强模型）"},
+                "conv_id": {"type": "string", "description": "可选：已有会话 ID（支持 c_xxx 短格式或 sidebar.conversation.c_xxx 全格式，传入则在同一对话追问）", "default": ""},
                 "timeout": {"type": "number", "description": "任务总超时时间（分钟），默认 15", "default": 15},
                 "mode": {"type": "string", "description": "default（可编辑）或 plan（只读规划/审查）", "default": "default"},
                 "clean_repo": {"type": "boolean", "description": "父目录挂载时把交接目录放到父挂载根 .geminidock-tasks 避免污染 Git 仓，默认 true", "default": True},
+                "no_reserve": {"type": "boolean", "description": "一次性任务设为 true，完成后立即释放槽位回池，不保留 5 分钟", "default": False},
+                "model": {"type": "string", "description": "可选：目标模型档位（carbon / neon / hydrogen / auto / strongest / fast），留空则沿用当前或按 [重]/[方案] 自动选最强", "default": ""},
+                "wait_for_slot_sec": {"type": "number", "description": "当槽位全忙时最多等待秒数（默认 15，上限 45 以避开 60s MCP 超时）", "default": 15},
+                "allow_folder_menu": {"type": "boolean", "description": "无空闲槽位时是否允许后台新建对话并点选文件夹菜单建槽（默认 false）", "default": False},
+                "queue_if_busy": {"type": "boolean", "description": "当槽位全忙或同仓库写任务进行中时进入异步队列返回 status=queued 与 queue_position，而非直接报错", "default": True},
+                "priority": {"type": "integer", "description": "队列调度优先级（1-10，默认 5，越小越先调度）", "default": 5},
+                "serialize_repo_writes": {"type": "boolean", "description": "同项目目录可写任务自动串行防覆盖，只读 mode=plan 与其他项目照常并发", "default": True},
                 "title": {"type": "string", "description": "可选任务标题", "default": ""},
             },
             "required": ["dir", "brief_text"],
@@ -135,6 +142,27 @@ TOOLS = [
         },
     },
     {
+        "name": "set_model",
+        "description": "纯后台读取或切换 Gemini.app 当前模型档位（carbon / neon / hydrogen / auto / strongest / fast）；不传 model 时仅读取当前模型。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "model": {"type": "string", "description": "目标模型名或档位（如 carbon / neon / hydrogen / auto / strongest），留空则只读查询", "default": ""},
+            },
+        },
+    },
+    {
+        "name": "release_slot",
+        "description": "立即释放或重置复用会话槽位回空闲池（支持 c_xxx / sidebar.conversation.c_xxx / all_failed / all_reserved）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conv_id": {"type": "string", "description": "会话 ID（如 c_xxx 或 sidebar.conversation.c_xxx），或 all_failed / all_reserved"},
+            },
+            "required": ["conv_id"],
+        },
+    },
+    {
         "name": "dispatch",
         "description": "向本机 Gemini App 任务模式派发一件新任务并等待 result.md 完成（长任务建议改用 submit + wait 避免宿主 60s 超时）。",
         "inputSchema": {
@@ -145,6 +173,11 @@ TOOLS = [
                 "timeout": {"type": "number", "description": "超时时间（分钟），默认 15", "default": 15},
                 "mode": {"type": "string", "description": "default 或 plan（只读）", "default": "default"},
                 "clean_repo": {"type": "boolean", "description": "父目录挂载时避免污染目标 Git 仓，默认 true", "default": True},
+                "no_reserve": {"type": "boolean", "description": "完成后立即释槽", "default": False},
+                "model": {"type": "string", "description": "可选：目标模型档位", "default": ""},
+                "queue_if_busy": {"type": "boolean", "description": "槽位忙时是否自动排队等待释槽", "default": True},
+                "priority": {"type": "integer", "description": "队列调度优先级（1-10，默认 5）", "default": 5},
+                "serialize_repo_writes": {"type": "boolean", "description": "同项目目录写任务自动串行", "default": True},
             },
             "required": ["dir", "brief_text"],
         },
@@ -155,11 +188,16 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "conv_id": {"type": "string", "description": "要追问的会话 ID"},
+                "conv_id": {"type": "string", "description": "要追问的会话 ID（支持 c_xxx 或 sidebar.conversation.c_xxx）"},
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "text": {"type": "string", "description": "追问内容"},
                 "timeout": {"type": "number", "description": "超时时间（分钟），默认 15", "default": 15},
                 "clean_repo": {"type": "boolean", "description": "父目录挂载时避免污染目标 Git 仓，默认 true", "default": True},
+                "no_reserve": {"type": "boolean", "description": "完成后立即释槽", "default": False},
+                "model": {"type": "string", "description": "可选：目标模型档位", "default": ""},
+                "queue_if_busy": {"type": "boolean", "description": "槽位忙时是否自动排队等待释槽", "default": True},
+                "priority": {"type": "integer", "description": "队列调度优先级（1-10，默认 5）", "default": 5},
+                "serialize_repo_writes": {"type": "boolean", "description": "同项目目录写任务自动串行", "default": True},
             },
             "required": ["conv_id", "dir", "text"],
         },
@@ -251,6 +289,11 @@ def _run_daemon_dispatch(
     conv_id: str = "",
     mode: str = "default",
     clean_repo: bool = True,
+    no_reserve: bool = False,
+    model: str = "",
+    queue_if_busy: bool = True,
+    priority: int = 5,
+    serialize_repo_writes: bool = True,
     progress_token: Any = None,
 ) -> dict[str, Any]:
     if not _use_daemon():
@@ -265,6 +308,11 @@ def _run_daemon_dispatch(
             "timeout": timeout,
             "mode": mode,
             "clean_repo": clean_repo,
+            "no_reserve": no_reserve,
+            "model": model,
+            "queue_if_busy": queue_if_busy,
+            "priority": priority,
+            "serialize_repo_writes": serialize_repo_writes,
         },
         timeout_sec=180.0,
     )
@@ -371,6 +419,7 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
         try:
             client = DaemonClient(STATE_DIR)
             if name == "submit":
+                wait_slot = max(0.0, min(45.0, float(args.get("wait_for_slot_sec", 15))))
                 res_obj = client.call(
                     "submit_task",
                     {
@@ -380,9 +429,16 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                         "timeout": float(args.get("timeout", 15)),
                         "mode": str(args.get("mode", "default")),
                         "clean_repo": bool(args.get("clean_repo", True)),
+                        "no_reserve": bool(args.get("no_reserve", False)),
+                        "model": str(args.get("model") or ""),
+                        "wait_for_slot_sec": wait_slot,
+                        "allow_folder_menu": bool(args.get("allow_folder_menu", False)),
+                        "queue_if_busy": bool(args.get("queue_if_busy", True)),
+                        "priority": int(args.get("priority", 5)),
+                        "serialize_repo_writes": bool(args.get("serialize_repo_writes", True)),
                         "title": str(args.get("title") or ""),
                     },
-                    timeout_sec=180.0,
+                    timeout_sec=55.0,
                 )
                 res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
             elif name == "wait":
@@ -409,7 +465,17 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
             elif name == "pool_status":
                 health = client.call("health", {}, timeout_sec=15.0)
                 pool = client.call("pool_status", {}, timeout_sec=15.0)
-                out: dict[str, Any] = {"ok": bool(health.get("ok")), "health": health, "pool": pool.get("conversations", {})}
+                out: dict[str, Any] = {
+                    "ok": bool(health.get("ok")),
+                    "machine_id": pool.get("machine_id") or health.get("machine_id") or "",
+                    "health": health,
+                    "pool": pool.get("conversations", {}),
+                    "pool_summary": pool.get("pool_summary") or health.get("pool_summary") or {},
+                    "active_tasks_detail": pool.get("active_tasks_detail") or health.get("active_tasks_detail") or [],
+                    "queued_tasks_detail": pool.get("queued_tasks_detail") or health.get("queued_tasks_detail") or [],
+                    "queued_count": pool.get("queued_count", health.get("queued_count", 0)),
+                    "queue_waiting": pool.get("queue_waiting", health.get("queue_waiting", 0)),
+                }
                 if args.get("dir"):
                     out["resolve_mount"] = client.call("resolve_mount", {"dir": args["dir"]}, timeout_sec=15.0)
                 res = _json_result(out)
@@ -420,6 +486,16 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                     timeout_sec=120.0,
                 )
                 res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
+            elif name == "set_model":
+                target_model = str(args.get("model") or "").strip()
+                if not target_model:
+                    res_obj = client.call("read_model", {}, timeout_sec=10.0)
+                else:
+                    res_obj = client.call("set_model", {"model": target_model}, timeout_sec=25.0)
+                res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
+            elif name == "release_slot":
+                res_obj = client.call("release_slot", {"conv_id": str(args["conv_id"])}, timeout_sec=10.0)
+                res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
             elif name == "dispatch":
                 res = _run_daemon_dispatch(
                     args["dir"],
@@ -427,6 +503,11 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                     float(args.get("timeout", 15)),
                     mode=str(args.get("mode", "default")),
                     clean_repo=bool(args.get("clean_repo", True)),
+                    no_reserve=bool(args.get("no_reserve", False)),
+                    model=str(args.get("model") or ""),
+                    queue_if_busy=bool(args.get("queue_if_busy", True)),
+                    priority=int(args.get("priority", 5)),
+                    serialize_repo_writes=bool(args.get("serialize_repo_writes", True)),
                     progress_token=progress_token,
                 )
             elif name == "followup":
@@ -436,6 +517,8 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                     float(args.get("timeout", 15)),
                     conv_id=args["conv_id"],
                     clean_repo=bool(args.get("clean_repo", True)),
+                    no_reserve=bool(args.get("no_reserve", False)),
+                    model=str(args.get("model") or ""),
                     progress_token=progress_token,
                 )
             elif name == "status":

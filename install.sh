@@ -51,7 +51,7 @@ BIN_DIR="$HOME/.local/bin"
 BIN_LINK="$BIN_DIR/gemini-app-run"
 DOCK_LINK="$BIN_DIR/geminidock"
 
-echo "=== GeminiDock v2.0.1 安装/升级 ==="
+echo "=== GeminiDock v2.2.0 安装/升级 ==="
 
 # 1. 系统与架构检查（macOS 15+ & Apple Silicon arm64，对齐官方 Gemini.app 最低要求）
 OS_NAME="$(uname -s)"
@@ -131,7 +131,7 @@ else
       cp -f "$SCRIPT_DIR/$f" "$INSTALL_DIR/$f"
     fi
   done
-  for d in skills scripts examples docs; do
+  for d in skills scripts templates examples docs; do
     if [[ -d "$SCRIPT_DIR/$d" ]]; then
       rm -rf "$INSTALL_DIR/$d"
       cp -R "$SCRIPT_DIR/$d" "$INSTALL_DIR/$d"
@@ -290,6 +290,9 @@ echo "   geminidock connect-folder --dir ~/dev          # 自动唤起 Gemini �
 echo "   # （或直接把 ~/dev 从 Finder 拖入 Gemini.app 窗口，或在 ⌘, 搜索「关联的文件夹」添加）"
 echo "   gemini-app-run prepare-pool --dir ~/dev --count 3"
 echo "   bash $INSTALL_DIR/scripts/doctor.sh"
+echo ""
+echo "4. 可选终端快捷命令（gp/gr/gd/gs/gmodel）："
+echo "   echo '[ -f ~/.local/share/geminidock/scripts/shell-shortcuts.sh ] && source ~/.local/share/geminidock/scripts/shell-shortcuts.sh' >> ~/.zshrc"
 echo ""
 
 if [[ "$DRY_RUN" -eq 0 && "$SKIP_CHECK" -eq 0 ]]; then

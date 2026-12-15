@@ -8,16 +8,18 @@
 
 ```bash
 # 派发新任务（支持 --task-root mount 将交接目录放父挂载根 .geminidock-tasks 保持目标仓干净）
-gemini-app-run --dir <项目目录> --brief <任务书.md> [--task-root project|mount] [--no-reserve] [--timeout 15] [--poll 2] [--allow-folder-menu]
+gemini-app-run --dir <项目目录> --brief <任务书.md> [--task-root project|mount] [--no-reserve] [--model carbon|neon|strongest] [--timeout 15] [--poll 2] [--allow-folder-menu]
 
-# 在已有 Gemini App 对话中追问续做
-gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--task-root project|mount] [--no-reserve] [--timeout 15]
+# 在已有 Gemini App 对话中追问续做（支持 c_xxx 短 ID）
+gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--task-root project|mount] [--no-reserve] [--model carbon|neon|strongest] [--timeout 15]
 
 # 会话复用池与目录挂载管理
 gemini-app-run prepare-pool --dir <父目录> [--count 2]
 gemini-app-run pool-status
 gemini-app-run pool-free --dir <项目目录> [--json]
-gemini-app-run release-slot --conv-id <conv_id>
+gemini-app-run release-slot --conv-id <conv_id>    # 或 --all-failed / --all-reserved
+gemini-app-run set-model [--model carbon|neon|strongest]
+gemini-app-run read-model
 gemini-app-run resolve-mount --dir <项目目录> [--json]
 gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>

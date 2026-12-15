@@ -241,7 +241,8 @@ init = by_id[1]["result"]
 health = by_id[2]["result"]
 assert init["protocolVersion"] == 1
 assert health.get("ok") is True, health
-print(f"proto={init['protocolVersion']},engine={health.get('engine')},pool_total={health.get('pool',{}).get('total')}")
+mid = health.get("machine_id") or ""
+print(f"proto={init['protocolVersion']},engine={health.get('engine')},machine_id={mid},pool_total={health.get('pool',{}).get('total')},queued={health.get('queued_count',0)}")
 PY
 )"
   ACP_RC=$?
@@ -251,6 +252,31 @@ PY
   else
     fail "acp_server.py / geminidockd 检查失败: ${ACP_TEST}"
   fi
+fi
+
+if [[ -f "$INSTALL_DIR/templates/command-rules.md" ]]; then
+  ok "命令前缀规则模板就绪: $INSTALL_DIR/templates/command-rules.md"
+else
+  warn "未找到命令前缀规则模板 ($INSTALL_DIR/templates/command-rules.md)"
+fi
+
+RULES_FOUND=0
+for rf in \
+  "$HOME/.gemini/config/AGENTS.md" \
+  "$HOME/.cursor/rules/geminidock-commands.mdc" \
+  "$HOME/.grok/rules/geminidock-commands.md" \
+  "$HOME/.clavue/CLAUDE.md" \
+  "$HOME/.codex/AGENTS.md" \
+  "$HOME/.claude/rules/geminidock-commands.md"
+do
+  if [[ -f "$rf" ]] && grep -Fq "GEMINIDOCK_COMMANDS_BEGIN" "$rf" 2>/dev/null; then
+    RULES_FOUND=$((RULES_FOUND + 1))
+  fi
+done
+if [[ "$RULES_FOUND" -gt 0 ]]; then
+  ok "已在 ${RULES_FOUND} 个宿主全局规则文件中启用命令前缀规则 (gp:/gr:/g:/gf:/gs:)"
+else
+  warn "尚未在任何宿主全局规则中安装命令前缀规则（运行 bash scripts/setup-agent.sh --agent all）"
 fi
 
 echo ""

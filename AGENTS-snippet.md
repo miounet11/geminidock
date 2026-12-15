@@ -1,12 +1,14 @@
-## 使用 Gemini App 当后台并行子代理（v2 + ACP）
+## 使用 Gemini App 当后台并行子代理（v2.2.0 命令前缀 + 异步队列 + 多机隔离）
 
-需要把规划、代码审查、编码、测试、联网调研交给本机 `/Applications/Gemini.app`（Task 模式）时：
+**核心原则：仅命令式触发（零静默干扰）** — 普通对话绝不自动调用 `gemini-app` MCP；仅当用户消息以 `gp:`、`gr:`、`g:`、`g[<model>]:`、`gf:`、`gs:`（或全角冒号 `：` / `/gp `、`/gr `、`/g `、`/gf `、`/gs`）开头时才按规则调度：
 
-1. **优先异步并发 MCP（永不撞 60s 超时）**：
-   - 派发：`submit(dir, brief_text, mode="default"|"plan", clean_repo=true)`（秒返 `task_id` + `conv_id`，自动复用父目录 `~/dev` 暖槽且不污染 Git 仓）。
-   - 等待：`wait(task_id, max_wait_sec=45, from_offset=0)` 循环增量回收。
-   - 控制：`steer(task_id, message)` 中途改派，`cancel(task_id)` 停止并释槽，`pool_status(dir)` 查槽位。
-2. **Clavue 原生 ACP 通道**：
-   已注册 `gemini-desktop` ACP Peer（`geminidock-acp`），可直接 `clavue peers run gemini-desktop`、`clavue acp-fleet probe --peer gemini-desktop` 或在 `FleetRun` 中用 `peer="gemini-desktop", isolation="shared"`。
-3. **沙盒测试闭环**：若项目测试依赖宿主机工具链（如 `~/.nvm`），由宿主跑完测试后把实测结果通过 `submit(..., conv_id=...)` 或 ACP 同会话回灌 Gemini App 完成终审。
-4. **CLI 兜底**：`gemini-app-run --dir <项目> --brief <任务书.md> --task-root mount --no-reserve`。
+1. **前缀路由**：
+   - `gp:` / `/gp `：只读方案规划（`mode="plan"`, `model="carbon"`, `no_reserve=true`, `clean_repo=true`, `queue_if_busy=true`）
+   - `gr:` / `/gr `：只读代码审查（`mode="plan"`, `model="carbon"`, `no_reserve=true`, `clean_repo=true`, `queue_if_busy=true`）
+   - `g:` / `/g `：代码实现/修改（`mode="default"`, `no_reserve=true`, `clean_repo=true`, `queue_if_busy=true`, `serialize_repo_writes=true`）
+   - `g[<model>]:`：指定模型（如 `g[carbon]:`、`gp[neon]:`、`gr[hydrogen]:`）
+   - `gf:` / `/gf `：同会话追问（传上轮 `conv_id`）
+   - `gs:` / `/gs`：查看 `pool_status()`（`machine_id`、当前模型、活跃与排队任务）
+2. **异步并发 + 10 任务排队防撞**：一律用 `submit` + `wait(max_wait_sec=45)` 循环；若返回 `status="queued"`，报告 `task_id` 与 `queue_position` 后继续 `wait`。同仓库可写任务自动串行，只读 `plan` 与其他仓库并行，多台 Mac 同账号按 `machine_id` 自动隔离互不抢槽。
+3. **Clavue 原生 ACP 通道**：`gemini-desktop` ACP Peer（`geminidock-acp`）同样支持 `queue_if_busy` 与 `model` 配置。
+4. **CLI 兜底**：`geminidock --dir <项目> --brief <任务书.md> --task-root mount --no-reserve`（或加载 `scripts/shell-shortcuts.sh` 后直接用 `gp` / `gr` / `gd` / `gs` / `gmodel`）。

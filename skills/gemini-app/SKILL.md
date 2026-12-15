@@ -3,9 +3,11 @@ name: gemini-app
 description: 把代码编写、重构、只读规划、代码审查、联网调研或排查任务派给本机 Gemini 桌面版（Task 模式）在后台并发执行，支持异步 submit/wait/steer/cancel、ACP v1 协议与同对话追问。
 ---
 
-# 用本机 Gemini App 当后台并行子代理（v2 + ACP）
+# 用本机 Gemini App 当后台并行子代理（v2.2.0 命令前缀 + 异步队列 + 多机隔离）
 
-当需要把任务分派给本机 `/Applications/Gemini.app` 的 Task 模式处理时，优先使用 **`gemini-app` MCP v2（异步并发）** 或 **`clavue` 原生 ACP Peer（`gemini-desktop`）**，也可直接调用 `gemini-app-run` CLI。
+当需要把任务分派给本机 `/Applications/Gemini.app` 的 Task 模式处理时，优先使用 **`gemini-app` MCP v2（异步并发 + 自动排队）** 或 **`clavue` 原生 ACP Peer（`gemini-desktop`）**，也可直接调用 `gemini-app-run` CLI。
+
+> **命令式触发原则**：普通对话绝不自动触发 `gemini-app` MCP，仅在用户消息以 `gp:` / `gr:` / `g:` / `g[<model>]:` / `gf:` / `gs:`（或全角 `：` / `/gp ` 等）开头时按对应模式派发；Gemini.app 不可用时如实汇报，不干扰主线。
 
 ## 适用与分工建议
 - **主动让 Gemini 桌面端参与的 5 类高频场景**：
@@ -17,18 +19,22 @@ description: 把代码编写、重构、只读规划、代码审查、联网调�
 - **不适用 / 留给宿主机主力 Agent**：
   - 需要宿主机钥匙串/外网 `curl`/`npm install`/`git push`/`gh`/`ssh` 的命令，或受 Gemini 沙盒权限限制（如 `~/.nvm` Node）的验收测试——**由宿主机运行测试并将结果通过 `followup` / `session/prompt` 回灌 Gemini 桌面端**。
 
-## 推荐用法 1：MCP v2 异步并发（防 60s 超时 + 不阻塞主线）
-1. **查槽位与挂载**：`pool_status(dir="/path/to/project")`（父目录 `~/dev` 的暖槽可自动复用）。
-2. **异步派发**（1~2 秒即返回 `task_id` 与 `conv_id`，默认 `clean_repo=true` 把交接文件放到父挂载根 `.geminidock-tasks/` 不污染 Git 仓）：
+## 推荐用法 1：MCP v2 异步并发（11 工具，防 60s 超时 + 不阻塞主线）
+1. **查槽位与队列**：`pool_status(dir="/path/to/project")`（父目录 `~/dev` 的暖槽可自动复用，返回 `active_tasks_detail`、`pool_summary` 与 `queue_waiting`）。
+2. **异步派发与 10 任务排队**（1~2 秒即返回 `task_id`，默认 `clean_repo=true` 把交接文件放到父挂载根 `.geminidock-tasks/` 不污染 Git 仓，`queue_if_busy=true` 槽忙自动排队返回 `status="queued"` 与 `queue_position`）：
    ```json
-   submit(dir="/path/to/project", brief_text="...", mode="plan", clean_repo=true)
+   submit(dir="/path/to/project", brief_text="...", mode="plan", clean_repo=true, no_reserve=true, model="carbon", queue_if_busy=true, priority=5, serialize_repo_writes=true)
    ```
-   可连续调用 `submit` 并发起多个任务，主 Agent 继续干自己的活。
+   - 一次性任务务必带 `no_reserve=true`；首行含 `[重]`/`[方案]` 或显式传 `model="carbon"` / `"neon"` / `"strongest"` 时纯后台自动切换模型（Stage 1 原生菜单栏「下一个模型」+ Stage 2 Popover 自动跳过配额上限项兜底）。
+   - 同仓库可写任务（`serialize_repo_writes=true`）自动串行防冲突；只读 `mode="plan"` 与其他仓库任务不阻塞并发；多 Mac 同账号按 `machine_id` 自动隔离槽位。
+   - 可连续调用 `submit` 并发起多个任务，主 Agent 继续干自己的活。
 3. **增量等待 / 回收**：每次调用 `wait(task_id="...", max_wait_sec=45, from_offset=0)`（避开 60s MCP 硬超时，返回增量 `delta` 与终态 `result`）。
-4. **中途纠偏 / 停止 / 追问**：
+4. **中途纠偏 / 停止 / 追问 / 释槽 / 切模型**：
    - 运行中改派：`steer(task_id="...", message="先别改 X，只看 Y")`
    - 立即停止并释槽：`cancel(task_id="...")`
-   - 同一对话续问：`submit(dir="...", brief_text="...", conv_id="<conv_id>")` 或 `followup(conv_id, dir, text)`。
+   - 同一对话续问：`submit(dir="...", brief_text="...", conv_id="<conv_id>")` 或 `followup(conv_id, dir, text)`（支持 `c_xxx` 短 ID）。
+   - 手动释槽 / 清失败槽：`release_slot(conv_id="all_failed")` 或 `release_slot(conv_id="c_xxx")`
+   - 读取/切换模型：`set_model(model="carbon")` 或 `set_model()` 只读查询。
 
 ## 推荐用法 2：Clavue 原生 ACP Peer（`gemini-desktop`）
 `~/.clavue/acp-peers/gemini-desktop.json` 已注册原生 ACP v1 通道（基于 `geminidock-acp` + `geminidockd`）：

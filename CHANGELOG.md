@@ -2,6 +2,27 @@
 
 本项目所有重要变更均记录于此。
 
+## [2.2.0] - 2026-12-15
+
+### 新增
+- **命令式前缀路由与全局规则自动装配**：新增 `templates/command-rules.md`（`gp:`/`gr:`/`g:`/`g[<model>]:`/`gf:`/`gs:` 与 `/gp`..`/gs` 显式触发，绝不静默干扰普通对话），`scripts/setup-agent.sh` 自动幂等写入 Antigravity、Cursor、Grok Build、Clavue、Codex、Claude Code 全局规则（支持 `--no-rules` 跳过）；新增 `scripts/shell-shortcuts.sh` 提供 `gp`/`gr`/`gd`/`gs`/`gmodel` 终端快捷命令。
+- **10 任务异步排队与同仓库写串行**：`geminidockd` 新增真实非阻塞 `status="queued"`、`queue_position` 与后台 `_dispatch_scheduler_loop`；`submit` / `dispatch` 新增 `queue_if_busy`（默认 `true`）、`priority`（1–10）与 `serialize_repo_writes`（默认 `true`）；同仓库写任务自动串行防覆盖，只读 `mode="plan"` 与其他仓库任务不阻塞并发；支持取消排队中任务（`cancel`）。
+- **多 Mac 同账号 `machine_id` 强隔离**：`ax_helper.swift`、`geminidockd.py` 与 `gemini-app-run` 自动解析并持久化本机 `machine_id`，在 `conv_pool.json`、`[host=<machine_id>]` 正文标记、`gd:<machine_id>#N` 侧栏命名与 `dispatch`/`continue-conv` 阶段严格过滤外机槽位，并自动识别/确认 Gemini.app「要发起新对话串吗？」跨设备切换提示（`foreign_device`）。
+- **两段式零人工后台切模型**：实测通过 Stage 1 原生菜单栏「下一个模型」后台切换 `Carbon`/`Neon`/`Hydrogen`；新增 Stage 2 `switchModelViaPopoverFallback`（自动跳过含「已达到上限」/`Limit reached` 或禁用项并恢复桌面快照），且 `auto_continue` 与 `steer_task` 全程钉住任务请求模型。
+
+## [2.1.0] - 2026-12-15
+
+### 新增
+- **纯后台模型读取与切换（`set_model` / `--model` / `[重]`/`[方案]` 自动选最强档）**：通过 `tab_stop_model_selector` 按钮读取当前模型名，并利用原生菜单栏「下一个模型」（`Next Model`）纯后台轮询切换 `Carbon` / `Neon` / `Hydrogen` / `Auto` / `strongest`（不弹出选择器浮窗、不抢焦点）；任务书首行含 `[重]`/`[方案]` 时自动切最强模型（优先 `Carbon`，降级 `Neon`）。
+- **MCP v2 升级至 11 工具 & 完整透传控制**：新增 `set_model` 与 `release_slot` 工具；`submit`、`dispatch`、`followup` 新增 `no_reserve`、`model`、`wait_for_slot_sec`（默认 15s、上限 45s 避开 60s MCP 超时）与 `allow_folder_menu` 参数，并支持短格式 `c_xxx` 会话 ID 自动补全。
+- **集中 `batch-poll` + 3 级 AX 优先级调度**：`ax_helper.swift` 新增 `batch-poll` 单趟批量轮询全部在跑会话；`geminidockd.py` 拆分为 `URGENT > DISPATCH > POLL` 三级优先级队列、集中 `_batch_poll_loop` 巡检线程、跨进程 `dispatch.lock` 协同以及 `serve` 崩溃自动拉起。
+- **`pool_status` / `health` 队列可视化**：返回 `active_tasks_detail`（含具体占槽仓库名、模式与已运行时长）、`pool_summary`（`idle_healthy` / `reserved` / `busy` / `failed_or_cooldown`）与 `queue_waiting`。
+
+### 修复与加固
+- **根治 `AXError -25202` 与 `dismissStaleDialogs` 1.5s 空转**：所有内容区检索限定在 `contentRoot()` 内并跳过 `AXOutline`；新增 `pressSidebarConversationWithRetry`（最多 3 次重定位重试）、`findSidebarConversationWithScroll` 滚动后句柄刷新、`stop-conv` 实时重读侧栏状态以及 `geminidockd` 瞬态 `-25202/-25204` 自动重试。
+- **修复 `startNewTask`（`未能新建对话或切换到 Gemini 任务模式`）**：适配 Gemini.app v1.153+ `chat-input-mode-toggle` / `chat-input-mode-assign` 控件，按侧栏「发起新对话」→ 菜单栏 → `googlegemini://newchat` 三重策略建新对话并明确区分建对话/切模式失败原因。
+- **修复槽位投毒与自愈**：`cancel_task` 成功停下会话后以健康空闲归还池中（不再误标失败）；`_select_candidates` 第 5 级在无健康槽位时自动复用冷却期（默认 180s）后的非 `needs_attention` 历史槽位；`geminidock release-slot` 支持 `--all-failed` / `--all-reserved`。
+
 ## [2.0.1] - 2026-12-13
 
 ### 新增与改进

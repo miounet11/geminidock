@@ -50,7 +50,7 @@ jobs:
           resps = [json.loads(l) for l in p.stdout.strip().splitlines()]
           assert [t["name"] for t in resps[1]["result"]["tools"]] == [
               "submit", "wait", "steer", "cancel", "pool_status", "prepare_pool",
-              "dispatch", "followup", "status",
+              "set_model", "release_slot", "dispatch", "followup", "status",
           ]
           print("MCP v2 stdio handshake on stock Python OK")
           PY

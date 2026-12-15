@@ -16,12 +16,17 @@
 
 ---
 
-## v2.0.0 新能力一览（ACP v1 + 异步并发 MCP v2 + 常驻守护进程）
+## v2.2.0 新能力一览（命令前缀路由 + 10 任务异步排队 + 多 Mac 同账号隔离 + 两段式切模型）
 
-- **常驻守护进程 `geminidockd` + Swift `serve` 模式**：持久维护 `gemini-ax-helper serve` 与 Unix Socket（`daemon.sock`），省去每轮冷启 Swift 进程开销，支持 `result.md` 增量流式推送与 `4s` `poll-tick`。
-- **原生 ACP v1 Peer（`geminidock-acp`）**：完整支持 `initialize`、`_clavue/health`、`session/new|prompt|steer|cancel|close` 与流式 `session/update`，自动接入 Clavue（`~/.clavue/acp-peers/gemini-desktop.json`）及轻量级 ACP 编排器。
-- **异步并发 MCP v2（9 工具）**：新增 `submit`（非阻塞 ~1.7s 返回 `task_id`）、`wait`、`steer`、`cancel`、`pool_status`、`prepare_pool`，并保留向后兼容的 `dispatch`、`followup`、`status`——彻底避开客户端 60s MCP 超时。
-- **祖先暖槽降级 + `.geminidock-tasks/` 零污染**：子仓库（如 `~/dev/myapp`）可直接复用已连接父目录（如 `~/dev`）的空闲暖槽，并通过 `--task-root mount` 把任务交接目录放到 `~/dev/.geminidock-tasks/`，完全不弄脏目标 Git 仓；支持软抢占、`--no-reserve` 与 `release-slot` 立即释槽。
+- **命令式前缀路由（零静默干扰）**：仅当消息以 `gp:`（只读规划）、`gr:`（只读审查）、`g:`（可写实现）、`g[carbon]:`（指定模型）、`gf:`（同会话追问）或 `gs:`（查池状态）开头时才调度 Gemini.app；`setup-agent.sh` 自动写入各大宿主全局规则，`scripts/shell-shortcuts.sh` 提供终端 `gp`/`gr`/`gd`/`gs`/`gmodel` 快捷命令。
+- **10 任务异步排队 + 同仓写串行**：`submit` 槽位全忙时秒返 `status="queued"` 与 `queue_position`，后台 `_dispatch_scheduler_loop` 在释槽后按优先级自动接续；同仓库写任务默认串行防覆盖，只读 `mode="plan"` 与其他仓库并发不阻塞。
+- **多 Mac 同账号 `machine_id` 隔离**：自动用本机 `machine_id` 标记 `[host=<machine_id>]`、侧栏 `gd:<machine_id>#N` 与 `conv_pool.json`，绝不误抢其他 Mac 的云端同步槽位，并自动处理「要发起新对话串吗？」跨设备提示。
+
+- **纯后台模型读取与切换（`set_model` / `--model` / `[重]`/`[方案]` 自动选最强）**：通过 `tab_stop_model_selector` 读取当前模型并用原生菜单栏「下一个模型」纯后台轮询切换 `Carbon` / `Neon` / `Hydrogen` / `Auto` / `strongest`（无浮窗、不抢焦点）；任务书含 `[重]`/`[方案]` 时自动切最强模型。
+- **常驻守护进程 `geminidockd` + `batch-poll` + 3 级优先级**：持久维护 `gemini-ax-helper serve`（崩溃自动重拉）、Unix Socket（`daemon.sock`）、集中单趟 `batch-poll` 巡检与 `URGENT > DISPATCH > POLL` 优先级调度，大幅降低队列拥堵与 `AXError -25202`。
+- **原生 ACP v1 Peer（`geminidock-acp`）**：完整支持 `initialize`、`_clavue/health`、`session/new|prompt|steer|cancel|close`、`session/set_config_option`（含 `model`）与流式 `session/update`，自动接入 Clavue（`~/.clavue/acp-peers/gemini-desktop.json`）及轻量级 ACP 编排器。
+- **异步并发 MCP v2（11 工具）**：在 `submit`（非阻塞 ~1.7s 返回 `task_id`，支持 `no_reserve`、`model`、`wait_for_slot_sec`）、`wait`、`steer`、`cancel`、`pool_status`（含 `active_tasks_detail` 与 `pool_summary`）、`prepare_pool` 基础上新增 `set_model` 与 `release_slot`（支持 `all_failed` / `c_xxx` 短 ID），彻底避开客户端 60s MCP 超时。
+- **祖先暖槽降级 + `.geminidock-tasks/` 零污染 + 槽位自愈**：子仓库（如 `~/dev/myapp`）可直接复用已连接父目录（如 `~/dev`）的空闲暖槽，并通过 `--task-root mount` 把任务交接目录放到 `~/dev/.geminidock-tasks/`，完全不弄脏目标 Git 仓；支持软抢占、`--no-reserve`、`release-slot --all-failed` 与冷却期自动回池。
 
 ---
 
@@ -157,18 +162,20 @@ bash scripts/doctor.sh
 
 直接把任务交给主 Agent，主 Agent 会优先使用异步非阻塞工具流：**`submit`（秒级返回 `task_id`）→ `wait(max_wait_sec=45)` / `status` →（需要时）`steer` / `cancel`**，也可在长任务期间并发查询 `pool_status`。
 
-`gemini-app` MCP v2 共暴露 **9 个工具**：
+`gemini-app` MCP v2 共暴露 **11 个工具**：
 
 | MCP 工具 | 参数 | 用途 |
 | :--- | :--- | :--- |
-| `submit` | `dir`, `brief_text`, `mode`, `clean_repo`, `no_reserve`, `conv_id`, `timeout` | 非阻塞派发或追问，毫秒~秒级返回 `{ ok, task_id, conv_id }` |
+| `submit` | `dir`, `brief_text`, `mode`, `clean_repo`, `no_reserve`, `model`, `wait_for_slot_sec`, `conv_id`, `timeout` | 非阻塞派发或追问，毫秒~秒级返回 `{ ok, task_id, conv_id }` |
 | `wait` | `task_id`, `max_wait_sec`（默认 `45`） | 等待任务完成并回收结果（避免 60s MCP 客户端超时，未完可再调一次） |
 | `steer` | `task_id`, `message` | 中途向运行中任务改派/纠偏 |
-| `cancel` | `task_id` | 停止运行中任务并释放槽位 |
-| `pool_status` | （无） | 毫秒级查看所有挂载槽位忙闲与活跃任务 |
+| `cancel` | `task_id` | 停止运行中任务并释放槽位（干净停下时不污染槽位） |
+| `pool_status` | `dir`（可选） | 毫秒级查看所有挂载槽位忙闲、`pool_summary`、`active_tasks_detail` 与 `queue_waiting` |
 | `prepare_pool` | `dir`, `count` | 后台预热指定父目录复用槽位 |
-| `dispatch` | `dir`, `brief_text`, `timeout`（分钟，默认 `15`） | 兼容旧版同步派发并等待完成 |
-| `followup` | `conv_id`, `dir`, `text`, `timeout` | 兼容旧版同会话同步追问 |
+| `set_model` | `model`（可选） | 纯后台读取或切换当前模型（`carbon`/`neon`/`hydrogen`/`auto`/`strongest`） |
+| `release_slot` | `conv_id` | 立即释放或重置槽位（支持 `c_xxx`、`all_failed`、`all_reserved`） |
+| `dispatch` | `dir`, `brief_text`, `timeout`, `model`, `no_reserve` | 兼容旧版同步派发并等待完成 |
+| `followup` | `conv_id`, `dir`, `text`, `timeout`, `model`, `no_reserve` | 兼容旧版同会话同步追问 |
 | `status` | `task_id` / `all` | 查看指定任务或全部任务状态 |
 
 ### 方式 B：通过原生 ACP v1（Clavue / 编排器直连）
@@ -221,7 +228,7 @@ bash setup-mcp.sh
 2. **Gemini App 登录了多个账号，需要切号或退出其他账号吗？**
    - 不需要。GeminiDock 会自动解析 `~/Library/Application Support/com.google.GeminiMacOS/account_config` 中当前激活的账号（如 `user1` / `user2` / `user3`），严格只读取当前激活账号的已连接目录；如需显式指定，可设置环境变量 `GEMINI_APP_RUN_USER_ALIAS=user2`。
 3. **派活时用的是 Gemini 的哪个模型？可以切换吗？**
-   - 默认沿用 Gemini.app 界面中当前选中的模型，直接在 Gemini.app 对话框底部的模型选择器里切换即可。当前任务（Task）模式不支持单独调节思考强度（effort）。
+   - 支持程序纯后台读取与切换（`set_model(model="carbon")`、`geminidock set-model --model carbon` 或 `submit(..., model="strongest")`），也可在任务书首行加 `[重]`/`[方案]` 自动切到当前可用最强模型（优先 `Carbon`，降级 `Neon`）。当前任务（Task）模式仍不支持单独调节思考强度（effort）。
 4. **为什么手动用 Gemini App 时总弹命令授权？用 GeminiDock 也会卡住吗？**
    - 后台派活期间，GeminiDock 会自动识别并点击标准工具运行确认卡（`要运行吗` / `Do you want to run`），不会乱点其他系统弹窗；若命令涉及外网访问权限提示，仍会保留给人工确认以保证安全。
 5. **同时派多个任务本机扛得住吗？走代理会不会掉授权？**

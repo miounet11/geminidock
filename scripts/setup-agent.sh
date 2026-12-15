@@ -3,7 +3,7 @@ set -euo pipefail
 
 AGENT=""
 DRY_RUN=0
-NO_AGENTS_MD=0
+NO_RULES=0
 INSTALL_DIR="${GEMINIDOCK_DIR:-${GEMINI_APP_KIT_DIR:-$HOME/.local/share/geminidock}}"
 
 usage() {
@@ -23,7 +23,8 @@ usage() {
 
 选项 / Options:
   --dry-run        仅打印将要修改的文件与内容，不写入磁盘
-  --no-agents-md   配置 codex 时不向 ~/.codex/AGENTS.md 追加规则片段
+  --no-rules       不向全局规则文件写入命令前缀规则（--no-agents-md 为兼容别名）
+  --no-agents-md   --no-rules 的兼容别名
   --prefix <dir>   指定 GeminiDock 安装目录（默认 ~/.local/share/geminidock）
   -h, --help       显示帮助
 EOF
@@ -35,7 +36,7 @@ while [[ $# -gt 0 ]]; do
       if [[ $# -lt 2 ]]; then echo "错误：--agent 需要指定目标" >&2; exit 2; fi
       AGENT="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
-    --no-agents-md) NO_AGENTS_MD=1; shift ;;
+    --no-rules|--no-agents-md) NO_RULES=1; shift ;;
     --prefix)
       if [[ $# -lt 2 ]]; then echo "错误：--prefix 需要指定目录" >&2; exit 2; fi
       INSTALL_DIR="$2"; shift 2 ;;
@@ -58,11 +59,16 @@ if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
   ACP_SERVER_PATH="$INSTALL_DIR/acp_server.py"
   SKILL_SRC="$INSTALL_DIR/skills/gemini-app"
   SNIPPET_SRC="$INSTALL_DIR/AGENTS-snippet.md"
+  CMD_RULES_SRC="$INSTALL_DIR/templates/command-rules.md"
 else
   MCP_SERVER_PATH="$REPO_DIR/mcp_server.py"
   ACP_SERVER_PATH="$REPO_DIR/acp_server.py"
   SKILL_SRC="$REPO_DIR/skills/gemini-app"
   SNIPPET_SRC="$REPO_DIR/AGENTS-snippet.md"
+  CMD_RULES_SRC="$REPO_DIR/templates/command-rules.md"
+fi
+if [[ ! -f "$CMD_RULES_SRC" && -f "$REPO_DIR/templates/command-rules.md" ]]; then
+  CMD_RULES_SRC="$REPO_DIR/templates/command-rules.md"
 fi
 
 # 选择最合适的 python3 绝对路径（避免 GUI 应用默认最小 PATH 找不到 Homebrew Python）
@@ -83,6 +89,49 @@ MCP_PATH_ENV="/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:/usr/bin:/bin:/u
 echo "=== GeminiDock 宿主 Agent 接入 ==="
 echo "Python: $PYTHON_BIN"
 echo "MCP Server: $MCP_SERVER_PATH"
+
+install_command_rules_block() {
+  local dest="$1"
+  local frontmatter="${2:-}"
+  if [[ "$NO_RULES" -eq 1 || ! -f "$CMD_RULES_SRC" ]]; then
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] 将幂等写入命令前缀规则到 ${dest}"
+    return 0
+  fi
+  mkdir -p "$(dirname "$dest")"
+  "$PYTHON_BIN" - "$dest" "$CMD_RULES_SRC" "$frontmatter" <<'PY'
+import re, shutil, sys
+from pathlib import Path
+
+dest_path = Path(sys.argv[1])
+rules_text = Path(sys.argv[2]).read_text(encoding="utf-8").strip()
+frontmatter = sys.argv[3].strip()
+
+if dest_path.is_file():
+    shutil.copy2(dest_path, dest_path.with_name(dest_path.name + ".bak"))
+    existing = dest_path.read_text(encoding="utf-8")
+else:
+    existing = ""
+
+pattern = re.compile(r"(?ms)<!--\s*GEMINIDOCK_COMMANDS_BEGIN.*?<!--\s*GEMINIDOCK_COMMANDS_END\s*-->")
+if pattern.search(existing):
+    new_text = pattern.sub(rules_text, existing, count=1)
+elif existing.strip():
+    new_text = existing.rstrip() + "\n\n" + rules_text + "\n"
+else:
+    if frontmatter:
+        new_text = frontmatter + "\n\n" + rules_text + "\n"
+    else:
+        new_text = rules_text + "\n"
+
+if not new_text.endswith("\n"):
+    new_text += "\n"
+dest_path.write_text(new_text, encoding="utf-8")
+PY
+  echo "✓ 已安装命令前缀规则: ${dest}"
+}
 
 install_shared_skill() {
   local dest="$HOME/.agents/skills/gemini-app"
@@ -124,6 +173,7 @@ servers["gemini-app"] = {
 cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY
   echo "✓ 已写入 Antigravity MCP: ${cfg}（重启 Antigravity 生效）"
+  install_command_rules_block "$HOME/.gemini/config/AGENTS.md"
 }
 
 setup_codex() {
@@ -137,8 +187,8 @@ setup_codex() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] 将创建软链 $skill_link -> $HOME/.agents/skills/gemini-app"
     echo "[dry-run] 将幂等写入 [mcp_servers.gemini-app] 到 $cfg"
-    if [[ "$NO_AGENTS_MD" -eq 0 ]]; then
-      echo "[dry-run] 若未包含则追加 AGENTS-snippet.md 到 $agents_md"
+    if [[ "$NO_RULES" -eq 0 ]]; then
+      echo "[dry-run] 将幂等写入命令前缀规则到 $agents_md"
     fi
     return
   fi
@@ -176,18 +226,7 @@ cfg_path.write_text(new_text, encoding="utf-8")
 PY
   echo "✓ 已写入 Codex MCP: ${cfg}（重启 Codex / ChatGPT 桌面端生效）"
 
-  if [[ "$NO_AGENTS_MD" -eq 0 && -f "$SNIPPET_SRC" ]]; then
-    if [[ -f "$agents_md" ]] && grep -Fq "使用 Gemini App 当子代理" "$agents_md"; then
-      echo "✓ $agents_md 已包含 Gemini App 子代理规则（跳过重复追加）"
-    else
-      if [[ -f "$agents_md" ]]; then
-        cp -p "$agents_md" "${agents_md}.bak"
-        printf '\n\n' >> "$agents_md"
-      fi
-      cat "$SNIPPET_SRC" >> "$agents_md"
-      echo "✓ 已追加规则片段到 $agents_md"
-    fi
-  fi
+  install_command_rules_block "$agents_md"
 }
 
 setup_claude() {
@@ -210,6 +249,7 @@ setup_claude() {
     echo "提示：未检测到 claude CLI，安装 Claude Code 后可运行："
     echo "  claude mcp add -s user gemini-app -- $PYTHON_BIN $MCP_SERVER_PATH"
   fi
+  install_command_rules_block "$HOME/.claude/rules/geminidock-commands.md"
 }
 
 setup_cursor() {
@@ -243,6 +283,7 @@ servers["gemini-app"] = {
 cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY
   echo "✓ 已写入 Cursor MCP: ${cfg}（重启 Cursor 生效）"
+  install_command_rules_block "$HOME/.cursor/rules/geminidock-commands.mdc" $'---\ndescription: GeminiDock command-prefix routing rules\nalwaysApply: true\n---'
 }
 
 setup_clavue() {
@@ -303,6 +344,7 @@ peer_doc = {
 peer_path.write_text(json.dumps(peer_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 PY
   echo "✓ 已写入 Clavue MCP (${cfg}) 与原生 ACP Peer (${peer_cfg})"
+  install_command_rules_block "$HOME/.clavue/CLAUDE.md"
 }
 
 setup_grok() {
@@ -329,6 +371,7 @@ setup_grok() {
   else
     echo "提示：未检测到 grok/grobuild CLI，跳过 Grok MCP 注册。"
   fi
+  install_command_rules_block "$HOME/.grok/rules/geminidock-commands.md"
 }
 
 case "$AGENT" in

@@ -25,10 +25,10 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from geminidockd import DaemonClient  # noqa: E402
+from geminidockd import DaemonClient, normalize_conv_id  # noqa: E402
 
 ACP_PROTOCOL_VERSION = 1
-SERVER_VERSION = "2.0.0"
+SERVER_VERSION = "2.2.0"
 
 _STDOUT_LOCK = threading.Lock()
 
@@ -120,6 +120,7 @@ class ACPSession:
         conv_id: str = "",
         timeout_min: float = 15.0,
         clean_repo: bool = True,
+        model: str = "",
         meta: dict[str, Any] | None = None,
     ):
         self.session_id = session_id
@@ -129,6 +130,7 @@ class ACPSession:
         self.conv_id = conv_id
         self.timeout_min = timeout_min
         self.clean_repo = clean_repo
+        self.model = model
         self.meta = meta or {}
         self.active_task_id = ""
         self.turns = 0
@@ -175,6 +177,21 @@ class ACPServer:
                 "options": [
                     {"value": "true", "name": "Mount root .geminidock-tasks (no git dirt)"},
                     {"value": "false", "name": "Project .gemini-task"},
+                ],
+            },
+            {
+                "id": "model",
+                "name": "Model Tier",
+                "category": "model",
+                "type": "select",
+                "currentValue": sess.model or "auto",
+                "options": [
+                    {"value": "", "name": "Keep Current / Auto ([重]/[方案] -> Strongest)"},
+                    {"value": "strongest", "name": "Strongest (Carbon / Neon)"},
+                    {"value": "carbon", "name": "Carbon"},
+                    {"value": "neon", "name": "Neon"},
+                    {"value": "hydrogen", "name": "Hydrogen"},
+                    {"value": "auto", "name": "Auto"},
                 ],
             },
         ]
@@ -269,6 +286,7 @@ class ACPServer:
                 except (ValueError, TypeError):
                     pass
             clean_repo = bool(meta.get("cleanRepo", True))
+            model = str(meta.get("model") or "").strip()
 
             sid = "gd_" + uuid.uuid4().hex[:12]
             mount_dir = str(rm.get("mount_dir") or cwd)
@@ -279,6 +297,7 @@ class ACPServer:
                 mode=mode,
                 timeout_min=timeout_min,
                 clean_repo=clean_repo,
+                model=model,
                 meta=meta,
             )
             with self._sessions_lock:
@@ -306,7 +325,8 @@ class ACPServer:
                 sess = self._sessions.get(sid)
             if sess is None:
                 cwd = str(params.get("cwd") or os.getcwd())
-                conv_id = sid if sid.startswith("sidebar.conversation.") else ""
+                norm_sid = normalize_conv_id(sid)
+                conv_id = norm_sid if norm_sid.startswith("sidebar.conversation.") else ""
                 rm = self.daemon.call("resolve_mount", {"dir": cwd}, timeout_sec=15.0)
                 if not rm.get("ok") or rm.get("folder_mode") == "unconnected":
                     _send_error(req_id, -32002, f"session {sid} not found and cwd {cwd} is unconnected")
@@ -381,7 +401,13 @@ class ACPServer:
                     pass
             elif cid == "clean_repo":
                 sess.clean_repo = val.lower() in ("1", "true", "yes")
-            # model / effort accepted gracefully as no-op (controlled in Gemini.app UI)
+            elif cid == "model":
+                sess.model = "" if val.strip().lower() in ("", "keep") else val.strip()
+                if sess.model:
+                    try:
+                        self.daemon.call("set_model", {"model": sess.model}, timeout_sec=20.0)
+                    except Exception:
+                        pass
             _send_result(req_id, {"configOptions": self._config_options(sess)})
             return
 
@@ -499,6 +525,9 @@ class ACPServer:
                         "mode": sess.mode,
                         "clean_repo": sess.clean_repo,
                         "no_reserve": False,
+                        "model": sess.model,
+                        "queue_if_busy": True,
+                        "serialize_repo_writes": True,
                         "extra_constraints": "\n".join(constraints),
                     },
                     timeout_sec=180.0,
@@ -536,7 +565,19 @@ class ACPServer:
                     payload["ttfbMs"] = ttfb_ms
                 _notify("_clavue/progress", payload)
 
-            send_progress("dispatched", "waiting_first_byte")
+            if sub.get("status") == "queued":
+                q_pos = sub.get("queue_position", 1)
+                q_reason = str(sub.get("queue_reason") or "pool_busy")
+                _notify("session/update", {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_thought_chunk",
+                        "content": {"type": "text", "text": f"[geminidock] 任务已进入队列（第 {q_pos} 位，原因：{q_reason}）\n"},
+                    },
+                })
+                send_progress("queued", "queued")
+            else:
+                send_progress("dispatched", "waiting_first_byte")
 
             def on_event(ev: dict[str, Any]) -> None:
                 nonlocal ttfb_ms, final_ev
@@ -600,6 +641,8 @@ class ACPServer:
                         "result_path": sub.get("result_path"),
                         "dispatch_sec": sub.get("dispatch_sec"),
                         "elapsed_sec": final_ev.get("elapsed_sec"),
+                        "model_name": sub.get("model_name") or "",
+                        "model_switched": bool(sub.get("model_switched", False)),
                     },
                 })
                 return
