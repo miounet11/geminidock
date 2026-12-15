@@ -55,13 +55,13 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-SERVER_INFO = {"name": "gemini-app", "version": "2.3.1"}
+SERVER_INFO = {"name": "gemini-app", "version": "2.3.2"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
     {
         "name": "submit",
-        "description": "异步非阻塞向本机 Gemini App 任务模式派发新任务或追问（约 1~2 秒返回 task_id 与 conv_id），之后可用 wait / status / steer / cancel 控制，适合并行派发且永不触发 60s MCP 超时。",
+        "description": "异步非阻塞向本机 Gemini App 任务模式派发新任务或追问（约 1~2 秒返回 task_id 与 conv_id），优先复用已连接父目录暖槽（clean_repo=true 隔离交接目录与沙箱）；之后用 wait / wait_any / steer / cancel 控制，永不触发 60s MCP 超时。仅同任务短追问（<=3~4轮）传 conv_id。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -86,7 +86,7 @@ TOOLS = [
     },
     {
         "name": "wait",
-        "description": "等待任务完成或流式拉取产出。默认 wait_mode=\"until_done\" 满等至终态或 max_wait_sec 到期，避免中间增量频繁唤醒；传 task_ids 时可并发回收最先完成任务。",
+        "description": "等待任务完成或流式拉取产出。默认 wait_mode=\"until_done\" 满等至终态或 max_wait_sec 到期，避免中间增量频繁唤醒；submit 返回 status=\"queued\" 时直接继续 wait 即可，无需重复提交。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -153,7 +153,7 @@ TOOLS = [
     },
     {
         "name": "prepare_pool",
-        "description": "在已连接的父目录下预建后台复用会话槽位（支持 rotate_stale=true 轮换高轮次或大备份旧槽）。",
+        "description": "在已连接的顶层父目录（如 ~/dev，建议 count=2~3）预建后台复用会话暖槽，供所有子仓库复用；支持 rotate_stale=true 先摘除高轮次/大备份旧槽再重建。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -176,7 +176,7 @@ TOOLS = [
     },
     {
         "name": "release_slot",
-        "description": "立即释放或重置复用会话槽位回空闲池（支持 c_xxx / sidebar.conversation.c_xxx / all_failed / all_reserved）。",
+        "description": "立即释放或重置复用会话槽位回空闲池（遇到坏槽/错配时优先传 conv_id=\"all_failed\" 自愈，支持 c_xxx / sidebar.conversation.c_xxx / all_failed / all_reserved）。",
         "inputSchema": {
             "type": "object",
             "properties": {

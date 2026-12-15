@@ -210,6 +210,26 @@ if [[ -x "$INSTALL_DIR/gemini-app-run" ]]; then
   fi
 fi
 
+if [[ -f "$INSTALL_DIR/geminidockd.py" ]]; then
+  python3 - "$INSTALL_DIR" <<'PY' || true
+import sys
+sys.path.insert(0, sys.argv[1])
+try:
+    from geminidockd import DaemonClient
+    h = DaemonClient().call("health", timeout_sec=3.0)
+except Exception:
+    sys.exit(0)
+if isinstance(h, dict) and h.get("ok"):
+    ps = h.get("pool_summary") or {}
+    stale_cnt = int(ps.get("stale") or 0)
+    failed_cnt = int(ps.get("failed_or_cooldown") or 0)
+    if failed_cnt > 0:
+        print(f"  [WARN] 检测到 {failed_cnt} 个失败/冷却/错配槽位，建议先运行: geminidock release-slot --all-failed")
+    if stale_cnt > 0:
+        print(f"  [WARN] 检测到 {stale_cnt} 个老化槽位 (stale)，建议运行: geminidock prepare-pool --dir <已连父目录> --count 2 --rotate-stale && geminidock gc")
+PY
+fi
+
 echo ""
 echo "6. 宿主 Agent 集成与 MCP 握手实测"
 if [[ -f "$HOME/.gemini/config/mcp_config.json" ]] && grep -q '"gemini-app"' "$HOME/.gemini/config/mcp_config.json"; then
@@ -339,7 +359,12 @@ else
   warn "未找到命令前缀规则模板 ($INSTALL_DIR/templates/command-rules.md)"
 fi
 
+EXPECTED_VER=""
+if [[ -f "$INSTALL_DIR/VERSION" ]]; then
+  EXPECTED_VER="$(tr -d ' \r\n' < "$INSTALL_DIR/VERSION" 2>/dev/null || true)"
+fi
 RULES_FOUND=0
+OUTDATED_RULES=""
 for rf in \
   "$HOME/.gemini/config/AGENTS.md" \
   "$HOME/.cursor/rules/geminidock-commands.mdc" \
@@ -350,10 +375,16 @@ for rf in \
 do
   if [[ -f "$rf" ]] && grep -Fq "GEMINIDOCK_COMMANDS_BEGIN" "$rf" 2>/dev/null; then
     RULES_FOUND=$((RULES_FOUND + 1))
+    if [[ -n "$EXPECTED_VER" ]] && ! grep -Fq "GEMINIDOCK_COMMANDS_BEGIN v${EXPECTED_VER}" "$rf" 2>/dev/null; then
+      OUTDATED_RULES="${OUTDATED_RULES} ${rf}"
+    fi
   fi
 done
 if [[ "$RULES_FOUND" -gt 0 ]]; then
   ok "已在 ${RULES_FOUND} 个宿主全局规则文件中启用命令前缀规则 (gp:/gr:/g:/gf:/gs:)"
+  if [[ -n "${OUTDATED_RULES// /}" ]]; then
+    warn "以下宿主全局规则版本落后于 v${EXPECTED_VER}:${OUTDATED_RULES}（请运行 bash ${INSTALL_DIR}/scripts/setup-agent.sh --agent all 同步最新最佳实践）"
+  fi
 else
   warn "尚未在任何宿主全局规则中安装命令前缀规则（运行 bash scripts/setup-agent.sh --agent all）"
 fi

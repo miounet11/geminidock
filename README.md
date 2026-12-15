@@ -16,6 +16,13 @@
 
 ---
 
+## v2.3.2 默认最佳实践固化一览（跨全项目自动生效）
+
+- **4 层默认机制**：通过全局规则（[templates/command-rules.md](templates/command-rules.md)）、全局 Skill（[skills/gemini-app/SKILL.md](skills/gemini-app/SKILL.md)）、MCP 工具默认契约（[mcp_server.py](mcp_server.py)）与体检自纠（[scripts/doctor.sh](scripts/doctor.sh)），跑一次 `setup-agent.sh --agent all` 后，本机所有现有与未来项目默认按最佳实践执行。
+- **核心默认行为**：顶层父目录暖槽优先 + `release_slot(all_failed)` / `prepare_pool(rotate_stale=true)` 先自愈；`gp:` → `g:` → 宿主机单测/编译 → `gf:` 回灌黄金闭环；`doctor.sh` 自动检测 `stale`/`failed` 槽位与宿主规则版本漂移。详见 [docs/best-practices.md](docs/best-practices.md)。
+
+---
+
 ## v2.3.1 稳定性修复一览（防卡死 / 沙箱自愈 / 对齐上游 v1.3.1）
 
 - **沙箱边界自愈**：当槽位实际挂载目录窄于项目目录时，自动将 `task_dir` 迁回 `<project_dir>/.gemini-task/<task_id>`，彻底解决 `../` 越界导致无法写入 `result.md` 的问题，并在复用 `conv_id` 时校验挂载一致性。
@@ -283,6 +290,7 @@ bash setup-mcp.sh
 
 ## 详细文档导航
 
+- [docs/best-practices.md](docs/best-practices.md) — **最佳实践手册**（4 层默认生效机制、顶层父目录暖槽、黄金闭环与避坑清单）
 - [docs/setup.md](docs/setup.md) — macOS 安装手册（Apple Silicon / macOS 15+、Gatekeeper、各宿主 TCC 权限矩阵、升级与卸载）
 - [docs/agents.md](docs/agents.md) — Antigravity、Codex（CLI & ChatGPT 桌面端）、Claude Code、Cursor 接入指南
 - [docs/network-mcp.md](docs/network-mcp.md) — 联网能力、`desktop-commander` 网关、Schema 清洗与 Gemini App v1.153+ 说明

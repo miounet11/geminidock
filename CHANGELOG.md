@@ -2,6 +2,13 @@
 
 本项目所有重要变更均记录于此。
 
+## [2.3.2] - 2026-12-15
+
+### 默认最佳实践固化（4 层跨全项目自动生效）
+- **全局规则层升级**：更新 `templates/command-rules.md` 与 `AGENTS-snippet.md` 至 `v2.3.2`，将「顶层父目录暖槽优先 + 坏槽先自愈（禁止动辄要求逐项目手工建槽）」「`gp:` → `g:` → 宿主机测试 → `gf:` 回灌黄金闭环」「同任务短追问 ≤3–4 轮」「失败不静默吞错」固化为全部 6 大宿主全局默认规则。
+- **全局 Skill 与 MCP 工具契约增强**：更新 `skills/gemini-app/SKILL.md` 纳入 6 大默认最佳实践 SOP，并在 `mcp_server.py` 的 `submit`/`wait`/`prepare_pool`/`release_slot` schema 描述中内置父目录暖槽与防坑约束。
+- **体检自纠与独立手册**：`scripts/doctor.sh` 新增 `daemon` `stale`/`failed_or_cooldown` 槽位积压巡检与各宿主全局规则版本漂移检测（落后于 `VERSION` 时直接提示 `setup-agent.sh --agent all` 修复）；新增 `docs/best-practices.md` 最佳实践手册并更新 `README.md` 与 `docs/multi-mac-prompt.md`。
+
 ## [2.3.1] - 2026-12-15
 
 ### 修复与对齐上游（防卡死 / 沙箱自愈 / AX 稳定性）

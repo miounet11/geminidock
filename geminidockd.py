@@ -92,7 +92,7 @@ def _read_daemon_version() -> str:
                 return v
     except OSError:
         pass
-    return "2.3.1"
+    return "2.3.2"
 
 
 DAEMON_VERSION = _read_daemon_version()
