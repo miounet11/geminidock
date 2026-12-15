@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GeminiDock v2.3.0 终端快捷命令（兼容 Bash 3.2+ 与 zsh）
+# GeminiDock v2.4.0 终端快捷命令（兼容 Bash 3.2+ 与 zsh）
 # 用法：在 ~/.zshrc 或 ~/.bashrc 中添加：
 #   [ -f ~/.local/share/geminidock/scripts/shell-shortcuts.sh ] && source ~/.local/share/geminidock/scripts/shell-shortcuts.sh
 
@@ -18,10 +18,10 @@ gp() {
   local bin prompt model dir
   bin="$(_geminidock_bin)"
   prompt="${1:-}"
-  model="${2:-carbon}"
+  model="${2:-strongest}"
   dir="$(pwd)"
   if [ -z "${prompt}" ]; then
-    echo "用法: gp \"规划目标\" [model，默认 carbon]"
+    echo "用法: gp \"规划目标\" [model，默认 strongest]"
     return 2
   fi
   "${bin}" --dir "${dir}" --mode plan --model "${model}" --task-root mount --no-reserve --brief-text "${prompt}"
@@ -32,13 +32,31 @@ gr() {
   local bin prompt model dir
   bin="$(_geminidock_bin)"
   prompt="${1:-}"
-  model="${2:-carbon}"
+  model="${2:-strongest}"
   dir="$(pwd)"
   if [ -z "${prompt}" ]; then
-    echo "用法: gr \"审查目标\" [model，默认 carbon]"
+    echo "用法: gr \"审查目标\" [model，默认 strongest]"
     return 2
   fi
   "${bin}" --dir "${dir}" --mode plan --model "${model}" --task-root mount --no-reserve --brief-text "请只读审查以下目标，最多列 3 个高置信度问题，每条附 文件路径:行号 与最小修复方案：${prompt}"
+}
+
+# 联网深度调研：gweb "调研问题" [模型]
+gweb() {
+  local bin prompt model dir
+  bin="$(_geminidock_bin)"
+  prompt="${1:-}"
+  model="${2:-strongest}"
+  dir="$(pwd)"
+  if [ -z "${prompt}" ]; then
+    echo "用法: gweb \"调研问题\" [model，默认 strongest]"
+    return 2
+  fi
+  "${bin}" --dir "${dir}" --mode plan --model "${model}" --task-root mount --no-reserve --brief-text "【联网调研】请使用内置 google:search 与 google:browse 检索最新一手官方文档，结论附真实来源 URL：${prompt}"
+}
+
+gresearch() {
+  gweb "$@"
 }
 
 # 可写实现：gd "实现任务" [模型]
@@ -57,6 +75,74 @@ gd() {
   else
     "${bin}" --dir "${dir}" --task-root mount --no-reserve --brief-text "${prompt}"
   fi
+}
+
+# 同会话追问：gf "追问内容" [conv_id]
+gf() {
+  local bin prompt cid dir
+  bin="$(_geminidock_bin)"
+  prompt="${1:-}"
+  cid="${2:-}"
+  dir="$(pwd)"
+  if [ -z "${prompt}" ]; then
+    echo "用法: gf \"追问内容\" [可选 conv_id，留空自动取当前目录最近一次会话]"
+    return 2
+  fi
+  if [ -z "${cid}" ]; then
+    cid="$(python3 - "${dir}" <<'PY'
+import json, os, sys
+from pathlib import Path
+cur_dir = os.path.realpath(sys.argv[1])
+tdir = Path(os.environ.get("GEMINI_APP_RUN_STATE_DIR", "/tmp/gemini-app-run-state")) / "tasks"
+if not tdir.is_dir():
+    sys.exit(0)
+files = sorted(tdir.glob("*.json"), key=lambda p: p.stat().st_mtime if p.exists() else 0, reverse=True)
+fallback = ""
+for p in files[:60]:
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        continue
+    c = str(d.get("conv_id") or "").strip()
+    if not c:
+        continue
+    if not fallback:
+        fallback = c
+    pdir = str(d.get("dir") or "")
+    if pdir and os.path.realpath(pdir) == cur_dir:
+        print(c)
+        sys.exit(0)
+if fallback:
+    print(fallback)
+PY
+)"
+  fi
+  if [ -z "${cid}" ]; then
+    echo "未找到可追问的历史 conv_id，请先用 gp/gd 发起任务或显式传入 conv_id"
+    return 2
+  fi
+  "${bin}" --dir "${dir}" --conv-id "${cid}" --task-root mount --no-reserve --brief-text "${prompt}"
+}
+
+# 等待多个任务完成：gw <task_id...>
+gw() {
+  local bin
+  bin="$(_geminidock_bin)"
+  if [ "$#" -eq 0 ]; then
+    echo "用法: gw <task_id1> [task_id2 ...]"
+    return 2
+  fi
+  "${bin}" wait "$@" --all --timeout 1800
+}
+
+# 一键自愈：gfix [父目录]
+gfix() {
+  local bin dir
+  bin="$(_geminidock_bin)"
+  dir="${1:-$(pwd)}"
+  "${bin}" release-slot --all-failed
+  "${bin}" prepare-pool --dir "${dir}" --count 2 --rotate-stale
+  "${bin}" gc
 }
 
 # 查看状态：gs

@@ -16,6 +16,14 @@
 
 ---
 
+## v2.4.0 零感知高效率迭代（零槽位自愈 / 模型冷却路由 / 画像协议 / 交付直读）
+
+- **零感知池自愈**：无可用复用槽位时自动在最宽已授权父目录建槽（`auto_prepare`）并立即派发；`_select_candidates` 优先选择新鲜祖先暖槽而非高轮次老化槽；空闲后台每 10 分钟静默轮换 1 个 `stale` 旧槽（有输入框草稿时自动跳过）并自动 `gc`。
+- **模型限额智能冷却路由**：记录 Carbon/Neon 限额时间并在冷却期（默认 15 分钟）内自动将 `strongest` / `carbon` 请求直达路由到 `neon` / `hydrogen`，免去每轮撞限额重试延迟，并在 `health.model_cooldowns` 透明展示。
+- **任务画像 + 自动 Git 上下文 + 交付 Diff**：支持 `task_type`（`plan` / `review` / `implement` / `research`）与 `gw:` / `gweb` 联网深度调研前缀；自动注入当前分支/最近提交/脏文件上下文；空闲仅写 `DONE` 空正文自动纠偏重跑 1 轮；`wait` / `dispatch` 终态直接返回 `changed_files`、`diff_stat`、`slot_turns` 与 `followup_recommended`。
+
+---
+
 ## v2.3.2 默认最佳实践固化一览（跨全项目自动生效）
 
 - **4 层默认机制**：通过全局规则（[templates/command-rules.md](templates/command-rules.md)）、全局 Skill（[skills/gemini-app/SKILL.md](skills/gemini-app/SKILL.md)）、MCP 工具默认契约（[mcp_server.py](mcp_server.py)）与体检自纠（[scripts/doctor.sh](scripts/doctor.sh)），跑一次 `setup-agent.sh --agent all` 后，本机所有现有与未来项目默认按最佳实践执行。

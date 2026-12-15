@@ -3,18 +3,18 @@ name: gemini-app
 description: 把代码编写、重构、只读规划、代码审查、联网调研或排查任务派给本机 Gemini 桌面版（Task 模式）在后台并发执行，支持异步 submit/wait/steer/cancel、ACP v1 协议与同对话追问。
 ---
 
-# 用本机 Gemini App 当后台并行子代理（v2.3.2 默认最佳实践 + 零轮询 + 沙箱自愈）
+# 用本机 Gemini App 当后台并行子代理（v2.4.0 零感知高效率 + 默认最佳实践）
 
 当需要把任务分派给本机 `/Applications/Gemini.app` 的 Task 模式处理时，优先使用 **`gemini-app` MCP v2（异步并发 + 自动排队）** 或 **`clavue` 原生 ACP Peer（`gemini-desktop`）**，也可直接调用 `gemini-app-run` CLI。
 
-> **命令式触发原则**：普通对话绝不自动触发 `gemini-app` MCP，仅在用户消息以 `gp:` / `gr:` / `g:` / `g[<model>]:` / `gf:` / `gs:`（或全角 `：` / `/gp ` 等）开头时按对应模式派发；Gemini.app 不可用时如实汇报，不干扰主线。
+> **命令式触发原则**：普通对话绝不自动触发 `gemini-app` MCP，仅在用户消息以 `gp:` / `gr:` / `gw:` / `g:` / `g[<model>]:` / `gf:` / `gs:`（或全角 `：` / `/gp ` 等）开头时按对应模式派发；Gemini.app 不可用时如实汇报，不干扰主线。
 
 ## 默认最佳实践（所有项目通用 SOP，详见 `docs/best-practices.md`）
-1. **顶层父目录挂载 + 预热 2–3 暖槽**：只连顶层工作目录（如 `geminidock connect-folder --dir ~/dev`）并预建 `prepare-pool --dir ~/dev --count 3`，所有子项目自动复用且支持 `clean_repo=true`；Clavue 多 worktree 须建在已连父目录下，禁放 `/tmp`。**禁止动辄要求用户为单个子项目手工新建零散会话。**
-2. **黄金闭环分工**：`gp:`（只读规划）→ `g:`（后台实现）→ 宿主机跑编译/单测/真机验收（`git commit/push`、`gh`、`ssh`、`npm/pip` 留宿主机）→ 报错再用 `gf:` 同会话回灌修复（同任务 ≤3–4 轮，换任务必新开）。
-3. **异步排队 + 中途纠偏**：始终 `submit` + `wait(wait_mode="until_done")` / `wait_any`，返回 `status="queued"` 时直接继续 `wait`，勿重复重提；跑偏立即 `steer` 纠偏或 `cancel` 释槽。
-4. **坏槽/老化槽位先自愈**：遇到失败/错配/老化槽位，优先 `release_slot(conv_id="all_failed")` 与 `prepare_pool(dir="<父目录>", count=2, rotate_stale=true)` + `geminidock gc` 轮换清理。
-5. **多 Mac / 锁屏 / 草稿避坑**：多 Mac 同账号按 `machine_id` 隔离，每台机各自 `prepare-pool`；长任务可开 `caffeinate -di` 防锁屏；遇到输入框草稿阻塞时先发送或清空草稿。
+1. **零感知热身与顶层父目录暖槽**：只连顶层工作目录（`geminidock connect-folder --dir ~/dev`）并预建 `prepare-pool --dir ~/dev --count 3`；`v2.4.0` 在无可用槽位时也会自动在最宽已授权父目录建槽（`auto_prepare`），空闲后台还会静默轮换老化槽位并补充暖槽。**禁止动辄要求用户为单个子项目手工新建零散会话。**
+2. **多倍效率并行拆单（Fan-out）**：复杂需求拆成 2–3 个互不冲突文件的子任务并发 `submit`（`task_type` 自动识别 `plan` / `review` / `implement` / `research`），并用 `wait_any(task_ids=[...], wait_all=true)` 或 `geminidock wait ... --all` 一次性回收。
+3. **黄金闭环 + 交付直读**：`gp:`（只读规划）→ `g:`（后台实现）→ 宿主机跑编译/单测/真机验收（`git commit/push`、`gh`、`ssh`、`npm/pip` 留宿主机）→ 报错再用 `gf:` 同会话回灌修复。`v2.4.0` 会自动注入轻量 Git 上下文、在遇到限额时 15 分钟冷却自动绕行、并在 `wait` 终态直接返回 `changed_files` / `diff_stat` / `followup_recommended`。
+4. **联网深度调研（`gw:` / `task_type="research"`）**：主动唤醒 Gemini.app 原生 `google:search` / `google:browse` 查最新一手官方文档并返回真实来源 URL。
+5. **坏槽自愈 & 多 Mac / 锁屏避坑**：遇残留异常先 `release_slot(conv_id="all_failed")`；多 Mac 同账号按 `machine_id` 隔离；长任务可开 `caffeinate -di` 防锁屏；Clavue worktree 禁放 `/tmp`。
 
 ## 适用与分工建议
 - **主动让 Gemini 桌面端参与的 5 类高频场景**：

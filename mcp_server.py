@@ -55,7 +55,7 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-SERVER_INFO = {"name": "gemini-app", "version": "2.3.2"}
+SERVER_INFO = {"name": "gemini-app", "version": "2.4.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
@@ -79,6 +79,10 @@ TOOLS = [
                 "queue_if_busy": {"type": "boolean", "description": "当槽位全忙或同仓库写任务进行中时进入异步队列返回 status=queued 与 queue_position，而非直接报错", "default": True},
                 "priority": {"type": "integer", "description": "队列调度优先级（1-10，默认 5，越小越先调度）", "default": 5},
                 "serialize_repo_writes": {"type": "boolean", "description": "同项目目录可写任务自动串行防覆盖，只读 mode=plan 与其他项目照常并发", "default": True},
+                "task_type": {"type": "string", "enum": ["auto", "plan", "review", "implement", "research"], "description": "任务画像：auto（自动识别）/ plan（只读架构规划）/ review（高置信度代码审查）/ implement（工程编码实现）/ research（激活内置 google:search/google:browse 联网深度调研）", "default": "auto"},
+                "auto_context": {"type": "boolean", "description": "自动注入轻量 Git 分支/状态上下文与画像质量协议，默认 true", "default": True},
+                "quality_gate": {"type": "boolean", "description": "启用严格五段式与验收证据自检（最多自动追问 2 轮），默认 false", "default": False},
+                "auto_prepare": {"type": "boolean", "description": "无可用复用槽位时自动在最宽已授权父目录建槽并立即派发（默认 true）"},
                 "title": {"type": "string", "description": "可选任务标题", "default": ""},
             },
             "required": ["dir", "brief_text"],
@@ -204,6 +208,10 @@ TOOLS = [
                 "serialize_repo_writes": {"type": "boolean", "description": "同项目目录写任务自动串行", "default": True},
                 "background": {"type": "boolean", "description": "设为 true 时立即返回 task_id，不阻塞等待完成", "default": False},
                 "wait_seconds": {"type": "number", "description": "可选：最多等待秒数，超时不杀进程直接返回 running 状态与 task_id"},
+                "task_type": {"type": "string", "enum": ["auto", "plan", "review", "implement", "research"], "description": "任务画像：auto / plan / review / implement / research", "default": "auto"},
+                "auto_context": {"type": "boolean", "description": "自动注入轻量 Git 上下文与画像质量协议，默认 true", "default": True},
+                "quality_gate": {"type": "boolean", "description": "启用严格五段式与验收证据自检，默认 false", "default": False},
+                "auto_prepare": {"type": "boolean", "description": "无可用复用槽位时自动建槽并派发（默认 true）"},
             },
             "required": ["dir", "brief_text"],
         },
@@ -327,25 +335,35 @@ def _run_daemon_dispatch(
     progress_token: Any = None,
     background: bool = False,
     wait_seconds: float | None = None,
+    task_type: str = "auto",
+    auto_context: bool = True,
+    quality_gate: bool = False,
+    auto_prepare: bool | None = None,
 ) -> dict[str, Any]:
     if not _use_daemon():
         return _run_dispatch_cli(project_dir, brief_text, timeout, conv_id=conv_id)
     client = DaemonClient(STATE_DIR)
+    sub_payload: dict[str, Any] = {
+        "dir": project_dir,
+        "brief_text": brief_text,
+        "conv_id": conv_id,
+        "timeout": timeout,
+        "mode": mode,
+        "clean_repo": clean_repo,
+        "no_reserve": no_reserve,
+        "model": model,
+        "queue_if_busy": queue_if_busy,
+        "priority": priority,
+        "serialize_repo_writes": serialize_repo_writes,
+        "task_type": task_type,
+        "auto_context": auto_context,
+        "quality_gate": quality_gate,
+    }
+    if auto_prepare is not None:
+        sub_payload["auto_prepare"] = auto_prepare
     sub = client.call(
         "submit_task",
-        {
-            "dir": project_dir,
-            "brief_text": brief_text,
-            "conv_id": conv_id,
-            "timeout": timeout,
-            "mode": mode,
-            "clean_repo": clean_repo,
-            "no_reserve": no_reserve,
-            "model": model,
-            "queue_if_busy": queue_if_busy,
-            "priority": priority,
-            "serialize_repo_writes": serialize_repo_writes,
-        },
+        sub_payload,
         timeout_sec=180.0,
     )
     if not sub.get("ok"):
@@ -387,6 +405,12 @@ def _run_daemon_dispatch(
                 "conv_id": w_res.get("conv_id") or sub.get("conv_id"),
                 "dispatch_sec": sub.get("dispatch_sec"),
                 "elapsed_sec": w_res.get("elapsed_sec"),
+                "model_name": w_res.get("model_name") or sub.get("model_name") or "",
+                "task_type": w_res.get("task_type") or sub.get("task_type") or "",
+                "changed_files": w_res.get("changed_files") or [],
+                "diff_stat": w_res.get("diff_stat") or "",
+                "slot_turns": w_res.get("slot_turns", 0),
+                "followup_recommended": w_res.get("followup_recommended", True),
                 "result": w_res.get("result") or "",
             })
         return _json_result(
@@ -429,6 +453,12 @@ def _run_daemon_dispatch(
             "conv_id": final_ev.get("conv_id") or sub.get("conv_id"),
             "dispatch_sec": sub.get("dispatch_sec"),
             "elapsed_sec": final_ev.get("elapsed_sec"),
+            "model_name": final_ev.get("model_name") or sub.get("model_name") or "",
+            "task_type": final_ev.get("task_type") or sub.get("task_type") or "",
+            "changed_files": final_ev.get("changed_files") or [],
+            "diff_stat": final_ev.get("diff_stat") or "",
+            "slot_turns": final_ev.get("slot_turns", 0),
+            "followup_recommended": final_ev.get("followup_recommended", True),
             "result": final_ev.get("result") or "",
         })
     return _json_result(
@@ -519,26 +549,28 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                 wait_slot = max(0.0, min(45.0, float(args.get("wait_for_slot_sec", 15))))
                 mode_val = str(args.get("mode", "default"))
                 no_res_val = bool(args["no_reserve"]) if "no_reserve" in args else (mode_val == "plan")
-                res_obj = client.call(
-                    "submit_task",
-                    {
-                        "dir": args["dir"],
-                        "brief_text": args["brief_text"],
-                        "conv_id": str(args.get("conv_id") or ""),
-                        "timeout": float(args.get("timeout_min") if args.get("timeout_min") is not None else args.get("timeout", 15)),
-                        "mode": mode_val,
-                        "clean_repo": bool(args.get("clean_repo", True)),
-                        "no_reserve": no_res_val,
-                        "model": str(args.get("model") or ""),
-                        "wait_for_slot_sec": wait_slot,
-                        "allow_folder_menu": bool(args.get("allow_folder_menu", False)),
-                        "queue_if_busy": bool(args.get("queue_if_busy", True)),
-                        "priority": int(args.get("priority", 5)),
-                        "serialize_repo_writes": bool(args.get("serialize_repo_writes", True)),
-                        "title": str(args.get("title") or ""),
-                    },
-                    timeout_sec=55.0,
-                )
+                sub_rpc_payload: dict[str, Any] = {
+                    "dir": args["dir"],
+                    "brief_text": args["brief_text"],
+                    "conv_id": str(args.get("conv_id") or ""),
+                    "timeout": float(args.get("timeout_min") if args.get("timeout_min") is not None else args.get("timeout", 15)),
+                    "mode": mode_val,
+                    "clean_repo": bool(args.get("clean_repo", True)),
+                    "no_reserve": no_res_val,
+                    "model": str(args.get("model") or ""),
+                    "wait_for_slot_sec": wait_slot,
+                    "allow_folder_menu": bool(args.get("allow_folder_menu", False)),
+                    "queue_if_busy": bool(args.get("queue_if_busy", True)),
+                    "priority": int(args.get("priority", 5)),
+                    "serialize_repo_writes": bool(args.get("serialize_repo_writes", True)),
+                    "task_type": str(args.get("task_type") or "auto"),
+                    "auto_context": bool(args.get("auto_context", True)),
+                    "quality_gate": bool(args.get("quality_gate", False)),
+                    "title": str(args.get("title") or ""),
+                }
+                if "auto_prepare" in args and args["auto_prepare"] is not None:
+                    sub_rpc_payload["auto_prepare"] = bool(args["auto_prepare"])
+                res_obj = client.call("submit_task", sub_rpc_payload, timeout_sec=55.0)
                 res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
             elif name == "wait":
                 max_w = float(args.get("max_wait_sec", 45))
@@ -654,6 +686,10 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                     progress_token=progress_token,
                     background=bool(args.get("background", False)),
                     wait_seconds=w_sec,
+                    task_type=str(args.get("task_type") or "auto"),
+                    auto_context=bool(args.get("auto_context", True)),
+                    quality_gate=bool(args.get("quality_gate", False)),
+                    auto_prepare=(bool(args["auto_prepare"]) if "auto_prepare" in args and args["auto_prepare"] is not None else None),
                 )
             elif name == "followup":
                 t_val = float(args.get("timeout_min") if args.get("timeout_min") is not None else args.get("timeout", 15))

@@ -81,6 +81,10 @@ MAX_QUALITY_FOLLOWUPS = 2
 QUALITY_REQUIRED_SECTIONS = ("结果", "改动", "验证", "没做完", "要我接手")
 MODEL_TIER_HEAVY_MARKERS = ("[重]", "[方案]", "[审查]", "[架构]", "[规划]", "[review]", "[plan]")
 MODEL_TIER_FAST_MARKERS = ("[快]", "[轻]", "[fast]", "[quick]")
+DEFAULT_MODEL_COOLDOWN_SEC = 900.0
+DEFAULT_IDLE_ROTATE_INTERVAL_SEC = 600.0
+DEFAULT_IDLE_GC_INTERVAL_SEC = 21600.0
+DEFAULT_TARGET_WARM_SLOTS = 2
 
 
 def _read_daemon_version() -> str:
@@ -92,7 +96,7 @@ def _read_daemon_version() -> str:
                 return v
     except OSError:
         pass
-    return "2.3.2"
+    return "2.4.0"
 
 
 DAEMON_VERSION = _read_daemon_version()
@@ -723,6 +727,18 @@ class TaskRecord:
         self.conv_not_found_since: float | None = None
         self.external_busy_retries = 0
         self.gemini_was_running_at_queue = False
+        self.task_type = "implement"
+        self.auto_prepare: bool | None = None
+        self.auto_prepare_attempted = False
+        self.auto_prepared_slot = False
+        self.delivery_check = True
+        self.empty_result_retries = 0
+        self.pre_git_status: dict[str, str] | None = None
+        self.changed_files: list[str] = []
+        self.diff_stat = ""
+        self.slot_turns = 0
+        self.followup_recommended = True
+        self.model_routed_from = ""
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -820,9 +836,147 @@ class TaskRecord:
             "model_warning": self.model_warning,
             "priority": self.priority,
             "queue_reason": self.queue_reason,
+            "task_type": self.task_type,
+            "auto_prepared_slot": self.auto_prepared_slot,
+            "changed_files": list(self.changed_files),
+            "diff_stat": self.diff_stat,
+            "slot_turns": self.slot_turns,
+            "followup_recommended": self.followup_recommended,
+            "model_routed_from": self.model_routed_from,
             "exit_code": self.exit_code,
             "error": self.error,
         }
+
+
+def _detect_task_type(brief_text: str, mode: str, explicit_task_type: str = "") -> str:
+    exp = (explicit_task_type or "").strip().lower()
+    if exp in ("plan", "review", "implement", "research"):
+        return exp
+    if mode == "plan":
+        if re.search(r"(联网|网页|搜索|查文档|最新文档|官方文档|search|browse|research|调研|检索)", brief_text or "", re.IGNORECASE):
+            return "research"
+        if re.search(r"(审查|review|diff|audit|找\s*bug|隐患|漏洞)", brief_text or "", re.IGNORECASE):
+            return "review"
+        return "plan"
+    return "implement"
+
+
+def _git_workspace_context(project_dir: Path) -> str:
+    try:
+        chk = subprocess.run(
+            ["git", "-C", str(project_dir), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        if chk.returncode != 0 or chk.stdout.strip().lower() != "true":
+            return ""
+        br = subprocess.run(
+            ["git", "-C", str(project_dir), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        lg = subprocess.run(
+            ["git", "-C", str(project_dir), "log", "-n", "3", "--oneline"],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        st = subprocess.run(
+            ["git", "-C", str(project_dir), "status", "--short"],
+            capture_output=True, text=True, timeout=1.5,
+        )
+    except Exception:
+        return ""
+    lines: list[str] = []
+    branch = br.stdout.strip() if br.returncode == 0 else ""
+    if branch:
+        lines.append(f"- 当前分支: {branch}")
+    commits = [ln.strip() for ln in (lg.stdout.splitlines() if lg.returncode == 0 else []) if ln.strip()][:3]
+    if commits:
+        lines.append(f"- 最近提交: {' | '.join(commits)}")
+    dirty = [ln.rstrip() for ln in (st.stdout.splitlines() if st.returncode == 0 else []) if ln.strip()][:15]
+    if dirty:
+        lines.append(f"- 当前工作区改动 ({len(dirty)} 项): " + "; ".join(dirty[:8]) + (" ..." if len(dirty) > 8 else ""))
+    else:
+        lines.append("- 当前工作区改动: clean")
+    return "\n".join(lines)
+
+
+def _git_status_snapshot(project_dir: Path) -> dict[str, str] | None:
+    try:
+        chk = subprocess.run(
+            ["git", "-C", str(project_dir), "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        if chk.returncode != 0 or chk.stdout.strip().lower() != "true":
+            return None
+        st = subprocess.run(
+            ["git", "-C", str(project_dir), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        if st.returncode != 0:
+            return None
+        snap: dict[str, str] = {}
+        for ln in st.stdout.splitlines():
+            if len(ln) >= 4:
+                xy = ln[:2]
+                path = ln[3:].strip()
+                if " -> " in path:
+                    path = path.split(" -> ", 1)[1].strip()
+                snap[path] = xy
+        return snap
+    except Exception:
+        return None
+
+
+def _git_delivery_diff(project_dir: Path, before: dict[str, str] | None) -> tuple[list[str], str]:
+    if before is None:
+        return [], ""
+    after = _git_status_snapshot(project_dir)
+    if after is None:
+        return [], ""
+    changed = sorted(
+        [p for p, st in after.items() if before.get(p) != st]
+        + [p for p in before if p not in after]
+    )[:40]
+    diff_stat = ""
+    try:
+        ds = subprocess.run(
+            ["git", "-C", str(project_dir), "diff", "--shortstat"],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        if ds.returncode == 0:
+            diff_stat = ds.stdout.strip()
+    except Exception:
+        pass
+    return changed, diff_stat
+
+
+def _compose_enhanced_brief(
+    brief_text: str,
+    *,
+    mode: str,
+    task_type: str,
+    project_dir: Path,
+    extra_constraints: str = "",
+    auto_context: bool = True,
+    is_followup: bool = False,
+) -> str:
+    header_lines: list[str] = []
+    if mode == "plan":
+        header_lines.append("【只读规划/审查模式】严禁修改、新建或删除任何项目源码/配置文件，仅允许读取分析并把结论写入本次 result.md。")
+    if extra_constraints:
+        header_lines.append(extra_constraints)
+    if auto_context and not is_followup:
+        protocols = {
+            "plan": "【执行协议·架构规划】先读取真实源码再设计；分条输出「现状与根因 / 改动文件与精确方案 / 边界与风险 / 宿主机验收步骤」，关键结论附 文件路径:行号；严禁改文件，阶段性增量更新 result.md。",
+            "review": "【执行协议·代码审查】先读取真实源码与当前变更；仅列高置信度真实问题（逻辑缺陷/竞态/边界/安全），每条附 文件路径:行号、触发路径与最小修复；严禁改文件。",
+            "research": "【执行协议·联网调研】主动使用内置 google:search 与 google:browse 查最新一手官方文档与版本说明，结论必须附真实来源 URL 与核实要点，严禁凭旧记忆编造，严禁改代码。",
+            "implement": "【执行协议·工程实现】先读目标文件与邻近测试保持风格一致，坚持最小改动；严禁执行 git commit/push、gh、ssh 及依赖宿主机 nvm/代理的命令；每完成一阶段增量写入 result.md，最终包含「改动文件清单 / 关键改动 / 自检或待宿主机验证项 / 遗留风险」。",
+        }
+        proto = protocols.get(task_type)
+        if proto:
+            header_lines.append(proto)
+        git_ctx = _git_workspace_context(project_dir)
+        if git_ctx:
+            header_lines.append("【项目实时上下文】\n" + git_ctx)
+    return ("\n".join(header_lines) + "\n\n" + brief_text) if header_lines else brief_text
 
 
 def _check_result_quality(result_path: Path, brief_path: Path, project_dir: Path) -> tuple[bool, list[str]]:
@@ -994,6 +1148,9 @@ class GeminiDockDaemon:
         self._check_cache: tuple[str, float, int, dict[str, Any]] | None = None
         self._backup_size_cache: dict[str, tuple[float, float]] = {}
         self._last_maint_ts: float = 0.0
+        self._model_cooldown_until: dict[str, float] = {}
+        self._last_idle_rotate_ts: float = 0.0
+        self._last_idle_gc_ts: float = 0.0
         self.machine_id = resolve_machine_id(self.state_dir)
 
     @contextlib.contextmanager
@@ -1179,9 +1336,10 @@ class GeminiDockDaemon:
             float(os.environ.get("GEMINI_DOCK_FAILED_SLOT_COOLDOWN_SEC", FAILED_SLOT_COOLDOWN_SEC)),
         )
 
-        def scan_mount(mdir: str, allow_reserved: bool, allow_cooldown: bool = False) -> tuple[list[str], list[str]]:
+        def scan_mount(mdir: str, allow_reserved: bool, allow_cooldown: bool = False, fresh_only: bool = False) -> tuple[list[str], list[str]]:
             mcanon = os.path.realpath(mdir)
-            pref: list[tuple[int, int, float, str]] = []
+            fresh_pref: list[tuple[int, float, str]] = []
+            stale_pref: list[tuple[int, float, str]] = []
             res_idle: list[tuple[int, float, int, str]] = []
             cooldown_idle: list[tuple[int, float, int, str]] = []
             excl: list[str] = []
@@ -1225,24 +1383,44 @@ class GeminiDockDaemon:
                         excl.append(cid)
                     continue
                 if emount == mcanon:
-                    pref.append((stale_rank, int(entry.get("turns") or 0), last_used, cid))
+                    if is_stale:
+                        stale_pref.append((int(entry.get("turns") or 0), last_used, cid))
+                    else:
+                        fresh_pref.append((int(entry.get("turns") or 0), last_used, cid))
                 elif emount != mcanon:
                     excl.append(cid)
-            pref.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
-            if pref:
+            fresh_pref.sort(key=lambda x: (x[0], x[1], x[2]))
+            stale_pref.sort(key=lambda x: (x[0], x[1], x[2]))
+            if fresh_pref:
                 for _, _, _, rcid in res_idle:
                     excl.append(rcid)
                 for _, _, _, ccid in cooldown_idle:
                     excl.append(ccid)
-                return [x[3] for x in pref], sorted(set(excl))
+                if fresh_only:
+                    for _, _, scid in stale_pref:
+                        excl.append(scid)
+                    return [x[2] for x in fresh_pref], sorted(set(excl))
+                return [x[2] for x in fresh_pref] + [x[2] for x in stale_pref], sorted(set(excl))
+            if not fresh_only and stale_pref:
+                for _, _, _, rcid in res_idle:
+                    excl.append(rcid)
+                for _, _, _, ccid in cooldown_idle:
+                    excl.append(ccid)
+                return [x[2] for x in stale_pref], sorted(set(excl))
             if allow_reserved and res_idle:
+                for _, _, scid in stale_pref:
+                    excl.append(scid)
                 for _, _, _, ccid in cooldown_idle:
                     excl.append(ccid)
                 res_idle.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
                 return [x[3] for x in res_idle], sorted(set(excl))
             if allow_cooldown and cooldown_idle:
+                for _, _, scid in stale_pref:
+                    excl.append(scid)
                 cooldown_idle.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
                 return [x[3] for x in cooldown_idle], sorted(set(excl))
+            for _, _, scid in stale_pref:
+                excl.append(scid)
             for _, _, _, rcid in res_idle:
                 excl.append(rcid)
             for _, _, _, ccid in cooldown_idle:
@@ -1256,14 +1434,31 @@ class GeminiDockDaemon:
         ]
         ancestors.sort(key=len, reverse=True)
 
-        for allow_res in (False, True):
-            pref, excl = scan_mount(exact_mount, allow_res)
-            if pref:
+        # Tier 1: exact unreserved (fresh -> stale fallback); if exact has ONLY stale slots and a fresh ancestor exists, prefer fresh ancestor
+        pref, excl = scan_mount(exact_mount, False)
+        if pref:
+            fresh_exact, _ = scan_mount(exact_mount, False, fresh_only=True)
+            if fresh_exact or not ancestors:
                 return os.path.realpath(exact_mount), pref, excl
             for anc in ancestors:
-                apref, aexcl = scan_mount(anc, allow_res)
+                apref, aexcl = scan_mount(anc, False, fresh_only=True)
                 if apref:
                     return anc, apref, aexcl
+            return os.path.realpath(exact_mount), pref, excl
+
+        # Tier 2: ancestor unreserved, then soft-reserved exact -> ancestors
+        for anc in ancestors:
+            apref, aexcl = scan_mount(anc, False)
+            if apref:
+                return anc, apref, aexcl
+
+        pref, excl = scan_mount(exact_mount, True)
+        if pref:
+            return os.path.realpath(exact_mount), pref, excl
+        for anc in ancestors:
+            apref, aexcl = scan_mount(anc, True)
+            if apref:
+                return anc, apref, aexcl
 
         # Tier 5: cooled-down failed/cancelled slots
         pref, excl = scan_mount(exact_mount, False, allow_cooldown=True)
@@ -1435,6 +1630,194 @@ class GeminiDockDaemon:
             self._pool_version += 1
             self._queue_cond.notify_all()
 
+    def _active_model_cooldowns(self, now: float | None = None) -> dict[str, int]:
+        cur = time.time() if now is None else now
+        expired = [m for m, until in self._model_cooldown_until.items() if until <= cur]
+        for m in expired:
+            self._model_cooldown_until.pop(m, None)
+        return {m: max(1, int(until - cur)) for m, until in sorted(self._model_cooldown_until.items())}
+
+    def _record_model_quota_from_resp(self, requested_model: str, resp: dict[str, Any]) -> None:
+        if not isinstance(resp, dict):
+            return
+        warn = f"{resp.get('model_warning') or ''} {resp.get('error') or ''}".strip()
+        if not warn or not re.search(r"(上限|limit\s*reached|quota|rate\s*limit)", warn, re.IGNORECASE):
+            return
+        cooldown_sec = max(5.0, float(os.environ.get("GEMINI_DOCK_MODEL_COOLDOWN_SEC", DEFAULT_MODEL_COOLDOWN_SEC)))
+        until = time.time() + cooldown_sec
+        warn_l = warn.lower()
+        req_l = (requested_model or "").strip().lower()
+        actual_l = str(resp.get("model_name") or "").strip().lower()
+        if "carbon" in warn_l or (req_l in ("carbon", "strongest", "heavy", "best", "pro") and actual_l != "carbon"):
+            self._model_cooldown_until["carbon"] = until
+        elif "neon" in warn_l or (req_l == "neon" and actual_l != "neon"):
+            self._model_cooldown_until["neon"] = until
+
+    def _resolve_routed_model(self, requested_model: str, strict_model: bool) -> tuple[str, str]:
+        if strict_model or not requested_model:
+            return requested_model, ""
+        self._active_model_cooldowns()
+        req = requested_model.strip().lower()
+        if req in ("strongest", "heavy", "best", "pro", "carbon") and "carbon" in self._model_cooldown_until:
+            target = "neon" if "neon" not in self._model_cooldown_until else "hydrogen"
+            return target, requested_model
+        if req == "neon" and "neon" in self._model_cooldown_until:
+            return "hydrogen", requested_model
+        return requested_model, ""
+
+    def _pick_widest_authorized_mount(self, project_dir: Path, connected_folders: list[str], fallback: str) -> str:
+        proj_canon = os.path.realpath(str(project_dir))
+        cands: list[str] = []
+        for r in connected_folders:
+            if not r:
+                continue
+            rc = os.path.realpath(str(r))
+            if rc in ("/", "/Users", "/tmp", "/private/tmp"):
+                continue
+            if _is_path_under(proj_canon, rc):
+                cands.append(rc)
+        if not cands:
+            return fallback
+        cands.sort(key=len)
+        return cands[0]
+
+    def _should_auto_prepare_on_empty(self, rec: TaskRecord) -> bool:
+        if rec.requested_conv_id or rec.auto_prepare_attempted:
+            return False
+        if rec.auto_prepare is not None:
+            return bool(rec.auto_prepare)
+        raw_env = os.environ.get("GEMINI_DOCK_AUTO_PREPARE_ON_EMPTY", "").strip()
+        if raw_env:
+            return raw_env == "1"
+        if os.environ.get("FAKE_HELPER_LOG"):
+            return False
+        return True
+
+    def _prepare_single_slot(self, target_dir: str, min_idle_cap: int = 1) -> tuple[bool, dict[str, Any]]:
+        p_args = ["prepare-pool-slot", "--dir", target_dir]
+        if self.machine_id:
+            p_args += ["--machine-id", self.machine_id]
+        code, data = self.ax.call(p_args, priority=PRIORITY_POLL)
+        if code != 0 or not isinstance(data, dict) or not data.get("ok"):
+            return False, {
+                "ok": False,
+                "code": code or 13,
+                "error": (data.get("error") if isinstance(data, dict) else None) or "prepare-pool failed",
+            }
+        cid = str(data.get("conv_id") or "")
+        mdir = os.path.realpath(str(data.get("mount_dir") or target_dir))
+        slot_idle_ready = data.get("slot_idle_ready")
+        if cid and slot_idle_ready is False:
+            deadline_idle = time.monotonic() + 15.0
+            while time.monotonic() < deadline_idle:
+                chk_c, chk_d = self.ax.call(["conv-status", "--conv-id", cid], priority=PRIORITY_POLL, timeout_sec=10.0)
+                if chk_c == 0 and isinstance(chk_d, dict) and chk_d.get("ok") and chk_d.get("conv_found"):
+                    if not chk_d.get("in_progress") and not chk_d.get("needs_attention"):
+                        break
+                else:
+                    break
+                time.sleep(0.5)
+        slot_title = ""
+        if cid:
+            max_idle = max(int(os.environ.get("GEMINI_APP_MAX_IDLE_CONVS", DEFAULT_MAX_IDLE_CONVS_PER_MOUNT)), min_idle_cap)
+            with self._locked_pool() as pool:
+                self._reap_dead_leases_unlocked(pool)
+                convs_map = pool.setdefault("conversations", {})
+                same_machine_cnt = sum(
+                    1 for e in convs_map.values()
+                    if isinstance(e, dict) and sanitize_machine_id(str(e.get("machine_id") or "")) == self.machine_id
+                )
+                slot_title = f"gd:{self.machine_id}#{same_machine_cnt + 1}" if self.machine_id else ""
+                convs_map[cid] = {
+                    "mount_dir": mdir,
+                    "machine_id": self.machine_id,
+                    "status": "idle",
+                    "busy_pid": 0,
+                    "task_id": "",
+                    "turns": 0,
+                    "last_used_ts": time.time(),
+                }
+                self._prune_idle_pool_entries_unlocked(pool, max_idle_per_mount=max_idle)
+                self._save_pool_unlocked(pool)
+            if slot_title:
+                self.ax.call(["rename-conv", "--conv-id", cid, "--title", slot_title], priority=PRIORITY_POLL, timeout_sec=10.0)
+        self._bump_pool_version()
+        return True, {"conv_id": cid, "mount_dir": mdir, "machine_id": self.machine_id, "title": slot_title}
+
+    def _idle_pool_maintenance(self, now: float) -> None:
+        if os.environ.get("FAKE_HELPER_LOG") and os.environ.get("GEMINI_DOCK_ENABLE_IDLE_MAINT") != "1":
+            return
+        with self._tasks_lock:
+            has_active = any(r.status in ("running", "queued", "pending") for r in self._tasks.values())
+        if has_active or self.ax.is_busy():
+            return
+
+        gc_interval = max(10.0, float(os.environ.get("GEMINI_DOCK_IDLE_GC_INTERVAL_SEC", DEFAULT_IDLE_GC_INTERVAL_SEC)))
+        if (now - self._last_idle_gc_ts) >= gc_interval:
+            self._last_idle_gc_ts = now
+            try:
+                self._gc_state(keep_days=7.0)
+            except Exception:
+                pass
+
+        if os.environ.get("GEMINI_DOCK_AUTO_ROTATE_STALE", "1").strip() == "0":
+            return
+        rot_interval = max(10.0, float(os.environ.get("GEMINI_DOCK_IDLE_ROTATE_INTERVAL_SEC", DEFAULT_IDLE_ROTATE_INTERVAL_SEC)))
+        if (now - self._last_idle_rotate_ts) < rot_interval:
+            return
+        self._last_idle_rotate_ts = now
+
+        stale_cand: tuple[float, str, str] | None = None
+        fresh_count_by_mount: dict[str, int] = {}
+        with self._locked_pool() as pool:
+            self._reap_dead_leases_unlocked(pool)
+            convs_map = pool.get("conversations", {})
+            for cid, entry in convs_map.items():
+                if not isinstance(entry, dict):
+                    continue
+                entry_mid = sanitize_machine_id(str(entry.get("machine_id") or ""))
+                if entry_mid and self.machine_id and entry_mid != self.machine_id:
+                    continue
+                if entry.get("status") == "busy" and _pid_alive(int(entry.get("busy_pid") or 0)):
+                    continue
+                mdir = os.path.realpath(str(entry.get("mount_dir") or "")) if entry.get("mount_dir") else ""
+                if not mdir:
+                    continue
+                is_stale, _sr, _mb = self._slot_stale_info(cid, entry)
+                if is_stale:
+                    lu = float(entry.get("last_used_ts") or 0.0)
+                    if stale_cand is None or lu < stale_cand[0]:
+                        stale_cand = (lu, cid, mdir)
+                else:
+                    last_outcome = str(entry.get("last_outcome") or "")
+                    if entry.get("last_done") is not False and (not last_outcome or last_outcome == "done"):
+                        fresh_count_by_mount[mdir] = fresh_count_by_mount.get(mdir, 0) + 1
+
+        if stale_cand is None:
+            return
+        _, stale_cid, stale_mount = stale_cand
+        d_code, d_data = self.ax.call(["composer-ready"], priority=PRIORITY_POLL, timeout_sec=5.0)
+        if d_code != 0 or not isinstance(d_data, dict) or not d_data.get("composer_ready") or d_data.get("composer_has_draft"):
+            return
+
+        removed = False
+        with self._locked_pool() as pool:
+            convs_map = pool.get("conversations", {})
+            entry = convs_map.get(stale_cid)
+            if isinstance(entry, dict) and not (entry.get("status") == "busy" and _pid_alive(int(entry.get("busy_pid") or 0))):
+                del convs_map[stale_cid]
+                self._save_pool_unlocked(pool)
+                removed = True
+        if not removed:
+            return
+        self._bump_pool_version()
+        _daemon_log(self.state_dir, f"Idle pool maintenance rotated stale slot {stale_cid} (mount={stale_mount})")
+        target_warm = max(0, int(os.environ.get("GEMINI_DOCK_TARGET_WARM_SLOTS", DEFAULT_TARGET_WARM_SLOTS)))
+        if fresh_count_by_mount.get(stale_mount, 0) < target_warm:
+            p_ok, p_info = self._prepare_single_slot(stale_mount, min_idle_cap=target_warm)
+            if p_ok:
+                _daemon_log(self.state_dir, f"Idle pool maintenance replenished warm slot {p_info.get('conv_id')} on {stale_mount}")
+
     def _cache_enabled(self) -> bool:
         if os.environ.get("FAKE_HELPER_LOG"):
             return False
@@ -1549,6 +1932,7 @@ class GeminiDockDaemon:
             "queue_waiting": self.ax.waiting_count(),
             "ax_avg_ms": self.ax.avg_ms(),
             "current_model": cur_model,
+            "model_cooldowns": self._active_model_cooldowns(),
             "error": chk.get("error"),
         }
 
@@ -1615,12 +1999,23 @@ class GeminiDockDaemon:
             self._bump_pool_version()
 
     def _ensure_task_dir_under_mount(self, rec: TaskRecord, effective_mount: str) -> None:
-        mount_canon = os.path.realpath(effective_mount) if effective_mount else os.path.realpath(str(rec.project_dir))
-        if _is_path_under(str(rec.task_dir), mount_canon):
+        proj_canon = os.path.realpath(str(rec.project_dir))
+        mount_canon = os.path.realpath(effective_mount) if effective_mount else proj_canon
+        relocate_to_mount = (
+            (rec.clean_repo or rec.task_root == "mount")
+            and not rec.task_root.startswith("/")
+            and mount_canon != proj_canon
+            and _is_path_under(proj_canon, mount_canon)
+            and _is_path_under(str(rec.task_dir), os.path.join(proj_canon, ".gemini-task"))
+        )
+        if not relocate_to_mount and _is_path_under(str(rec.task_dir), mount_canon):
             return
-        new_root = Path(os.path.realpath(str(rec.project_dir))) / ".gemini-task"
-        if rec.clean_repo:
-            _ensure_git_info_exclude(rec.project_dir, ".gemini-task/")
+        if relocate_to_mount:
+            new_root = Path(mount_canon) / ".geminidock-tasks"
+        else:
+            new_root = Path(proj_canon) / ".gemini-task"
+            if rec.clean_repo:
+                _ensure_git_info_exclude(rec.project_dir, ".gemini-task/")
         new_root.mkdir(parents=True, exist_ok=True)
         cand = rec.task_id
         idx = 1
@@ -1686,6 +2081,17 @@ class GeminiDockDaemon:
                 "result": clean if done else "",
                 "result_path": str(rec.result_path),
                 "elapsed_sec": round(rec.elapsed_sec or (time.time() - rec.started_ts), 2),
+                "model_name": rec.model_name,
+                "model_tier": rec.model_tier,
+                "model_switched": rec.model_switched,
+                "model_warning": rec.model_warning,
+                "model_routed_from": rec.model_routed_from,
+                "task_type": rec.task_type,
+                "auto_prepared_slot": rec.auto_prepared_slot,
+                "changed_files": list(rec.changed_files),
+                "diff_stat": rec.diff_stat,
+                "slot_turns": rec.slot_turns,
+                "followup_recommended": rec.followup_recommended,
                 "exit_code": rec.exit_code,
                 "error": rec.error,
             }
@@ -1839,6 +2245,8 @@ class GeminiDockDaemon:
             if params.get("strict_model"):
                 s_args.append("--strict-model")
             code, res = self.ax.call(s_args, priority=PRIORITY_DISPATCH, timeout_sec=20.0)
+            if isinstance(res, dict):
+                self._record_model_quota_from_resp(target_model, res)
             if code == 0 and isinstance(res, dict) and res.get("ok") and res.get("model_name"):
                 self._last_model_info = {
                     "model_name": res.get("model_name") or "",
@@ -1965,50 +2373,10 @@ class GeminiDockDaemon:
                         self._save_pool_unlocked(pool)
             created = []
             for _ in range(count):
-                p_args = ["prepare-pool-slot", "--dir", target_dir]
-                if self.machine_id:
-                    p_args += ["--machine-id", self.machine_id]
-                code, data = self.ax.call(p_args, priority=PRIORITY_POLL)
-                if code != 0 or not data.get("ok"):
-                    return {"ok": False, "code": code or 13, "created": created, "rotated_ids": rotated_ids, "error": data.get("error") or "prepare-pool failed"}
-                cid = str(data.get("conv_id") or "")
-                mdir = os.path.realpath(str(data.get("mount_dir") or target_dir))
-                slot_idle_ready = data.get("slot_idle_ready")
-                if cid and slot_idle_ready is False:
-                    deadline_idle = time.monotonic() + 15.0
-                    while time.monotonic() < deadline_idle:
-                        chk_c, chk_d = self.ax.call(["conv-status", "--conv-id", cid], priority=PRIORITY_POLL, timeout_sec=10.0)
-                        if chk_c == 0 and chk_d.get("ok") and chk_d.get("conv_found"):
-                            if not chk_d.get("in_progress") and not chk_d.get("needs_attention"):
-                                break
-                        else:
-                            break
-                        time.sleep(0.5)
-                slot_title = ""
-                if cid:
-                    with self._locked_pool() as pool:
-                        self._reap_dead_leases_unlocked(pool)
-                        convs_map = pool.setdefault("conversations", {})
-                        same_machine_cnt = sum(
-                            1 for e in convs_map.values()
-                            if isinstance(e, dict) and sanitize_machine_id(str(e.get("machine_id") or "")) == self.machine_id
-                        )
-                        slot_title = f"gd:{self.machine_id}#{same_machine_cnt + 1}" if self.machine_id else ""
-                        convs_map[cid] = {
-                            "mount_dir": mdir,
-                            "machine_id": self.machine_id,
-                            "status": "idle",
-                            "busy_pid": 0,
-                            "task_id": "",
-                            "turns": 0,
-                            "last_used_ts": time.time(),
-                        }
-                        self._prune_idle_pool_entries_unlocked(pool, max_idle_per_mount=max(int(os.environ.get("GEMINI_APP_MAX_IDLE_CONVS", DEFAULT_MAX_IDLE_CONVS_PER_MOUNT)), count))
-                        self._save_pool_unlocked(pool)
-                    if slot_title:
-                        self.ax.call(["rename-conv", "--conv-id", cid, "--title", slot_title], priority=PRIORITY_POLL, timeout_sec=10.0)
-                created.append({"conv_id": cid, "mount_dir": mdir, "machine_id": self.machine_id, "title": slot_title})
-            self._bump_pool_version()
+                p_ok, p_info = self._prepare_single_slot(target_dir, min_idle_cap=count)
+                if not p_ok:
+                    return {"ok": False, "code": int(p_info.get("code") or 13), "created": created, "rotated_ids": rotated_ids, "error": p_info.get("error") or "prepare-pool failed"}
+                created.append(p_info)
             return {"ok": True, "created": created, "rotated_ids": rotated_ids, "machine_id": self.machine_id}
 
         if method == "submit_task":
@@ -2082,6 +2450,17 @@ class GeminiDockDaemon:
                     "result": clean if done else "",
                     "result_path": str(rec.result_path),
                     "elapsed_sec": round(rec.elapsed_sec or (time.time() - rec.started_ts), 2),
+                    "model_name": rec.model_name,
+                    "model_tier": rec.model_tier,
+                    "model_switched": rec.model_switched,
+                    "model_warning": rec.model_warning,
+                    "model_routed_from": rec.model_routed_from,
+                    "task_type": rec.task_type,
+                    "auto_prepared_slot": rec.auto_prepared_slot,
+                    "changed_files": list(rec.changed_files),
+                    "diff_stat": rec.diff_stat,
+                    "slot_turns": rec.slot_turns,
+                    "followup_recommended": rec.followup_recommended,
                     "exit_code": rec.exit_code,
                     "error": rec.error,
                 }
@@ -2257,6 +2636,9 @@ class GeminiDockDaemon:
             self._ensure_task_dir_under_mount(rec, effective_mount)
             t_disp_start = time.time()
             prompt = self._build_prompt(rec.project_dir, effective_mount, rec.task_dir, followup=bool(rec.requested_conv_id))
+            dispatch_model, routed_from = self._resolve_routed_model(rec.requested_model, rec.strict_model)
+            if routed_from:
+                rec.model_routed_from = routed_from
             d_code = 13
             d_resp: dict[str, Any] = {}
             ok = False
@@ -2269,11 +2651,12 @@ class GeminiDockDaemon:
                     ]
                     if self.machine_id:
                         h_args += ["--machine-id", self.machine_id]
-                    if rec.requested_model:
-                        h_args += ["--model", rec.requested_model]
+                    if dispatch_model:
+                        h_args += ["--model", dispatch_model]
                     if rec.strict_model:
                         h_args.append("--strict-model")
                     d_code, d_resp = self.ax.call(h_args, priority=PRIORITY_DISPATCH)
+                    self._record_model_quota_from_resp(dispatch_model or rec.requested_model, d_resp)
                     ok = (d_code == 0 and bool(d_resp.get("ok")) and bool(d_resp.get("continued")))
                     if ok:
                         break
@@ -2295,32 +2678,62 @@ class GeminiDockDaemon:
                     }
                 used_cid = rec.requested_conv_id if ok else ""
             else:
-                helper_args = [
-                    "dispatch", "--dir", str(rec.project_dir), "--mount-dir", effective_mount,
-                    "--prompt", prompt, "--skip-post-wait",
-                ]
-                if self.machine_id:
-                    helper_args += ["--machine-id", self.machine_id]
-                if rec.requested_model:
-                    helper_args += ["--model", rec.requested_model]
-                if rec.strict_model:
-                    helper_args.append("--strict-model")
-                for cid in preferred_convs:
-                    helper_args += ["--preferred-conv", cid]
-                for cid in excluded_convs:
-                    helper_args += ["--exclude-conv", cid]
-                if rec.allow_folder_menu:
-                    helper_args.append("--allow-folder-menu")
+                def _build_fresh_helper_args(mdir: str, pref_list: list[str], excl_list: list[str]) -> list[str]:
+                    hargs = [
+                        "dispatch", "--dir", str(rec.project_dir), "--mount-dir", mdir,
+                        "--prompt", prompt, "--skip-post-wait",
+                    ]
+                    if self.machine_id:
+                        hargs += ["--machine-id", self.machine_id]
+                    if dispatch_model:
+                        hargs += ["--model", dispatch_model]
+                    if rec.strict_model:
+                        hargs.append("--strict-model")
+                    for c in pref_list:
+                        hargs += ["--preferred-conv", c]
+                    for c in excl_list:
+                        hargs += ["--exclude-conv", c]
+                    if rec.allow_folder_menu:
+                        hargs.append("--allow-folder-menu")
+                    return hargs
+
+                helper_args = _build_fresh_helper_args(effective_mount, preferred_convs, excluded_convs)
                 d_code, d_resp = self.ax.call(helper_args, priority=PRIORITY_DISPATCH)
+                self._record_model_quota_from_resp(dispatch_model or rec.requested_model, d_resp)
                 ok = (d_code == 0 and bool(d_resp.get("ok")))
                 if not ok and not _is_maybe_sent(d_resp):
                     err_txt = str(d_resp.get("error") or "")
                     if ("AXError -25202" in err_txt or "AXError -25204" in err_txt or "AXError -25205" in err_txt or "AXError -25206" in err_txt):
                         time.sleep(0.4)
                         d_code, d_resp = self.ax.call(helper_args, priority=PRIORITY_DISPATCH)
+                        self._record_model_quota_from_resp(dispatch_model or rec.requested_model, d_resp)
                         ok = (d_code == 0 and bool(d_resp.get("ok")))
                 if not ok and d_resp.get("invalid_convs"):
                     self._mark_slots_mount_mismatch([str(c) for c in (d_resp.get("invalid_convs") or []) if c])
+                if (
+                    not ok
+                    and not _is_maybe_sent(d_resp)
+                    and not d_resp.get("pool_all_busy")
+                    and not d_resp.get("screen_locked")
+                    and not d_resp.get("foreign_device")
+                    and d_code == 13
+                    and d_resp.get("folder_mode") != "unconnected"
+                    and self._should_auto_prepare_on_empty(rec)
+                ):
+                    rec.auto_prepare_attempted = True
+                    boot_mount = self._pick_widest_authorized_mount(rec.project_dir, rec.connected_folders, effective_mount)
+                    p_ok, p_info = self._prepare_single_slot(boot_mount)
+                    new_cid = str(p_info.get("conv_id") or "")
+                    if p_ok and new_cid:
+                        effective_mount = str(p_info.get("mount_dir") or boot_mount)
+                        self._ensure_task_dir_under_mount(rec, effective_mount)
+                        prompt = self._build_prompt(rec.project_dir, effective_mount, rec.task_dir, followup=False)
+                        helper_args = _build_fresh_helper_args(effective_mount, [new_cid], [])
+                        d_code, d_resp = self.ax.call(helper_args, priority=PRIORITY_DISPATCH)
+                        self._record_model_quota_from_resp(dispatch_model or rec.requested_model, d_resp)
+                        ok = (d_code == 0 and bool(d_resp.get("ok")))
+                        if ok:
+                            rec.auto_prepared_slot = True
                 used_cid = str(d_resp.get("conv_id") or "")
                 if not ok and d_resp.get("pool_all_busy"):
                     with self._tasks_lock:
@@ -2473,8 +2886,14 @@ class GeminiDockDaemon:
         no_reserve = (mode == "plan") if raw_no_reserve is None else bool(raw_no_reserve)
         allow_folder_menu = bool(params.get("allow_folder_menu", False))
         extra_constraints = str(params.get("extra_constraints") or "").strip()
-        requested_model = detect_brief_model_request(brief_text, str(params.get("model") or ""), mode=mode)
+        task_type = _detect_task_type(brief_text, mode, str(params.get("task_type") or ""))
+        eff_model_mode = "plan" if task_type in ("plan", "review", "research") else mode
+        requested_model = detect_brief_model_request(brief_text, str(params.get("model") or ""), mode=eff_model_mode)
         strict_model = bool(params.get("strict_model", False))
+        auto_context = bool(params.get("auto_context", True)) and os.environ.get("GEMINI_DOCK_AUTO_CONTEXT", "1").strip() != "0"
+        raw_auto_prepare = params.get("auto_prepare")
+        auto_prepare: bool | None = None if raw_auto_prepare is None else bool(raw_auto_prepare)
+        delivery_check = bool(params.get("delivery_check", True)) and os.environ.get("GEMINI_DOCK_DELIVERY_CHECK", "1").strip() != "0"
         queue_if_busy = bool(params.get("queue_if_busy", True))
         try:
             priority = max(1, min(10, int(params.get("priority") or 5)))
@@ -2521,12 +2940,15 @@ class GeminiDockDaemon:
         task_id, task_dir = self._create_task_dir(project_dir, initial_task_mount, clean_repo=clean_repo, task_root=task_root)
         brief_path = task_dir / "brief.md"
         result_path = task_dir / "result.md"
-        header_lines: list[str] = []
-        if mode == "plan":
-            header_lines.append("【只读规划/审查模式】严禁修改、新建或删除任何项目源码/配置文件，仅允许读取分析并把结论写入本次 result.md。")
-        if extra_constraints:
-            header_lines.append(extra_constraints)
-        full_brief = ("\n".join(header_lines) + "\n\n" + brief_text) if header_lines else brief_text
+        full_brief = _compose_enhanced_brief(
+            brief_text,
+            mode=mode,
+            task_type=task_type,
+            project_dir=project_dir,
+            extra_constraints=extra_constraints,
+            auto_context=auto_context,
+            is_followup=bool(conv_id),
+        )
         brief_path.write_text(full_brief, encoding="utf-8")
 
         state_file = self.tasks_dir / f"{task_id}-daemon.json"
@@ -2559,6 +2981,11 @@ class GeminiDockDaemon:
         rec.requested_conv_id = conv_id
         rec.connected_folders = connected_folders
         rec.base_effective_mount = base_effective_mount
+        rec.task_type = task_type
+        rec.auto_prepare = auto_prepare
+        rec.delivery_check = delivery_check
+        if mode != "plan":
+            rec.pre_git_status = _git_status_snapshot(project_dir)
         rec.quality_gate = bool(params.get("quality_gate", False)) or ("状态: ok|partial|blocked" in brief_text)
         rec.conv_title = str(params.get("conv_title") or params.get("title") or "").strip()[:28]
         rec.app_tag = str(params.get("app_tag") or "").strip()
@@ -2587,6 +3014,9 @@ class GeminiDockDaemon:
                     "model_requested": rec.model_requested,
                     "model_switched": rec.model_switched,
                     "model_warning": rec.model_warning,
+                    "model_routed_from": rec.model_routed_from,
+                    "task_type": rec.task_type,
+                    "auto_prepared_slot": rec.auto_prepared_slot,
                     "machine_id": self.machine_id,
                 }
             if should_retry and queue_if_busy:
@@ -2622,6 +3052,7 @@ class GeminiDockDaemon:
                     "queue_position": q_pos,
                     "queue_reason": rec.queue_reason,
                     "model_requested": rec.model_requested,
+                    "task_type": rec.task_type,
                     "machine_id": self.machine_id,
                 }
             if should_retry and not queue_if_busy and time.time() < slot_deadline:
@@ -2819,6 +3250,7 @@ class GeminiDockDaemon:
         if (now - self._last_maint_ts) >= 300.0:
             self._last_maint_ts = now
             self._maybe_auto_restart_gemini_app(now)
+        self._idle_pool_maintenance(now)
 
     def _evaluate_app_slow_metrics(self, since_ts: float) -> tuple[bool, str]:
         metrics_file = self.state_dir / "helper_metrics.jsonl"
@@ -3075,6 +3507,31 @@ class GeminiDockDaemon:
                         time.sleep(0.25)
                         done2, _ = _check_result_done(rec.result_path)
                         if done2:
+                            if not rec.quality_gate and rec.delivery_check and rec.empty_result_retries < 1 and rec.conv_id:
+                                try:
+                                    body_chk = _clean_final_result(rec.result_path.read_text(encoding="utf-8", errors="replace")).strip()
+                                except OSError:
+                                    body_chk = ""
+                                if not body_chk:
+                                    rec.empty_result_retries += 1
+                                    _strip_trailing_done(rec.result_path)
+                                    last_stat_key = None
+                                    rel_task = os.path.relpath(os.path.realpath(str(rec.task_dir)), os.path.realpath(rec.mount_dir))
+                                    host_tag = f"[host={self.machine_id}] " if self.machine_id else ""
+                                    e_prompt = (
+                                        f"{host_tag}【交付自检补全】检测到 {rel_task}/result.md 仅写了 DONE 但正文为空。"
+                                        f"请对照 {rel_task}/brief.md（绝对路径 {rec.brief_path}）把完整的结论、改动或调研内容写入 {rel_task}/result.md（绝对路径 {rec.result_path}），写完后再在最后一行写 DONE。"
+                                    )
+                                    e_args = ["continue-conv", "--conv-id", rec.conv_id, "--mount-dir", rec.mount_dir, "--prompt", e_prompt, "--skip-post-wait"]
+                                    if self.machine_id:
+                                        e_args += ["--machine-id", self.machine_id]
+                                    e_code, e_data = self.ax.call(e_args, priority=PRIORITY_DISPATCH)
+                                    if (e_code == 0 and isinstance(e_data, dict) and e_data.get("ok") and e_data.get("continued")) or _is_maybe_sent(e_data):
+                                        rec.last_activity_ts = time.time()
+                                        rec.emit({"event": "progress", "liveness": "streaming", "message": "empty_result_recovery"})
+                                        self._save_task_state(rec)
+                                        time.sleep(poll_file_sec)
+                                        continue
                             if rec.quality_gate:
                                 q_ok, q_issues = _check_result_quality(rec.result_path, rec.brief_path, rec.project_dir)
                                 if not q_ok:
@@ -3115,6 +3572,18 @@ class GeminiDockDaemon:
                                 rec._emitted_char_len = len(clean_final)
                             if rem_delta:
                                 rec.emit({"event": "delta", "text": rem_delta, "liveness": "streaming"})
+                            if rec.mode != "plan" and rec.pre_git_status is not None:
+                                rec.changed_files, rec.diff_stat = _git_delivery_diff(rec.project_dir, rec.pre_git_status)
+                            slot_turns_val = 0
+                            slot_is_stale = False
+                            if rec.conv_id:
+                                with self._locked_pool() as pool_meta:
+                                    p_ent = pool_meta.get("conversations", {}).get(rec.conv_id)
+                                    if isinstance(p_ent, dict):
+                                        slot_turns_val = int(p_ent.get("turns") or 0)
+                                        slot_is_stale, _sr, _mb = self._slot_stale_info(rec.conv_id, p_ent)
+                            rec.slot_turns = slot_turns_val
+                            rec.followup_recommended = bool(slot_turns_val < 4 and not slot_is_stale)
                             self._release_lease(rec.conv_id, rec.task_id, True, "done", rec.no_reserve)
                             if rec.finish(
                                 "done",
@@ -3127,6 +3596,13 @@ class GeminiDockDaemon:
                                     "result": clean_final,
                                     "result_path": str(rec.result_path),
                                     "elapsed_sec": round(time.time() - rec.started_ts, 2),
+                                    "model_name": rec.model_name,
+                                    "task_type": rec.task_type,
+                                    "changed_files": list(rec.changed_files),
+                                    "diff_stat": rec.diff_stat,
+                                    "slot_turns": rec.slot_turns,
+                                    "followup_recommended": rec.followup_recommended,
+                                    "auto_prepared_slot": rec.auto_prepared_slot,
                                 },
                             ):
                                 self._save_task_state(rec)

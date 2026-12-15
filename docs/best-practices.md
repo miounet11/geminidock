@@ -2,7 +2,7 @@
 
 [← 返回中文 README](../README.md) | [多机升级提示词](multi-mac-prompt.md)
 
-GeminiDock 从 **v2.3.2** 起把这套最佳实践内置为 4 层默认机制，只需在每台 Mac 运行一次 `bash install.sh` 与 `bash ~/.local/share/geminidock/scripts/setup-agent.sh --agent all`，以后该机上的**所有项目**都会自动默认按最佳实践运行，无需在每个业务仓库重复配置：
+GeminiDock 从 **v2.3.2 / v2.4.0** 起把这套最佳实践内置为 4 层默认机制，并在 **v2.4.0** 进一步实现了「零感知自愈 + 多倍效率并发 + 上下文/交付自动闭环」——只需在每台 Mac 运行一次 `bash install.sh` 与 `bash ~/.local/share/geminidock/scripts/setup-agent.sh --agent all`，以后该机上的**所有项目**都会自动默认按最佳实践运行：
 
 1. **全局规则层**（[templates/command-rules.md](../templates/command-rules.md)）：`setup-agent.sh` 自动注入 Antigravity、Codex、Claude Code、Cursor、Clavue、Grok Build 的全局规则文件。
 2. **全局 Skill 层**（[skills/gemini-app/SKILL.md](../skills/gemini-app/SKILL.md)）：写入 `~/.agents/skills/gemini-app/` 等宿主目录（避开 `~/.gemini/config/skills/` 防套娃）。
@@ -23,7 +23,8 @@ GeminiDock 从 **v2.3.2** 起把这套最佳实践内置为 4 层默认机制，
 | --- | --- | --- |
 | `gp:` / `/gp ` | `mode="plan"`, `model="strongest"`, `no_reserve=true` | 架构规划、方案设计（只读不改文件，用完即还槽） |
 | `gr:` / `/gr ` | `mode="plan"`, `model="strongest"`, `no_reserve=true` | 代码审查、Diff 找高置信度 Bug |
-| `g:` / `/g ` | `mode="default"`, `serialize_repo_writes=true` | 后台编码实现、重构、补单测（同仓写任务自动串行） |
+| `gw:` / `gweb:` / `/gw ` | `mode="plan"`, `task_type="research"` | 联网深度调研（激活原生 `google:search`/`google:browse` 并附来源 URL） |
+| `g:` / `/g ` | `mode="default"`, `serialize_repo_writes=true` | 后台编码实现、重构、补单测（同仓写任务自动串行，自动注入 Git 上下文） |
 | `g[neon]:` 等 | 显式指定模型 | 需要指定 `carbon` / `neon` / `hydrogen` 时使用 |
 | `gf:` / `/gf ` | 继承上轮 `conv_id` | **仅限同任务 ≤3–4 轮短追问**；换新任务务必新开 |
 | `gs:` / `gm:` | `pool_status()` / `set_model()` | 查看本机 `machine_id`、队列/槽位健康度、切换模型 |

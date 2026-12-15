@@ -2,6 +2,14 @@
 
 本项目所有重要变更均记录于此。
 
+## [2.4.0] - 2026-12-15
+
+### 零感知高效率 & 最大化发挥 Gemini.app 能力
+- **零槽位自动建槽 & 后台静默养池**：`_try_dispatch_record` 在无可用复用槽位时自动挑选最宽已授权父目录（如 `~/dev`）调用 `_prepare_single_slot` 建槽并立即派发（`auto_prepare`）；`_select_candidates` 优先选择新鲜祖先暖槽而非 `stale` 精确挂载旧槽；`_maintenance_tick` 新增 `_idle_pool_maintenance`，在空闲且无输入框草稿时静默轮换老化槽位并补充暖槽、定期执行 `gc`。
+- **模型限额 15 分钟冷却路由**：`geminidockd` 记录触发限额/Quota 警告的模型并在冷却期（默认 `900s`，可由 `GEMINI_DOCK_MODEL_COOLDOWN_SEC` 配置）内直接将 `strongest`/`carbon` 路由到 `neon` 或 `hydrogen`，避免重复撞限额耗时，并在 `health.model_cooldowns` 展示。
+- **任务画像引擎 + 自动 Git 上下文 + 交付闭环**：新增 `task_type`（`auto` / `plan` / `review` / `implement` / `research`）与 `gw:` / `gweb` 联网调研前缀（激活 `google:search` / `google:browse`）；自动注入当前分支、最近 3 次提交与工作区改动；捕获派发前/交付后 Git 变更，在 `wait` / `dispatch` 终态直接返回 `changed_files`、`diff_stat`、`slot_turns` 与 `followup_recommended`；遇到空正文只写 `DONE` 自动纠偏重试 1 轮。
+- **MCP & 终端快捷命令升级**：`mcp_server.py`（保持 12 工具契约不变）为 `submit` / `dispatch` 新增 `task_type` / `auto_context` / `quality_gate` / `auto_prepare` 参数；`scripts/shell-shortcuts.sh` 新增 `gweb` / `gf` / `gw` / `gfix` 并将 `gp`/`gr` 默认模型设为 `strongest`。
+
 ## [2.3.2] - 2026-12-15
 
 ### 默认最佳实践固化（4 层跨全项目自动生效）

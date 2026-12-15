@@ -101,6 +101,12 @@ if cmd in ("dispatch", "continue-conv"):
     if cmd == "dispatch" and os.environ.get("FAKE_DISPATCH_MAYBE_SENT") == "1":
         print(json.dumps({"ok": False, "code": 14, "conv_id": cid, "error": "后台点击发送按钮后输入框未清空，任务可能已发出（MAYBE_SENT），为避免重复发送不再重试"}))
         sys.exit(14)
+    if cmd == "dispatch" and os.environ.get("FAKE_DISPATCH_EMPTY_ONCE") == "1":
+        emp_flag = log_file.with_suffix(".disp_empty_once")
+        if not emp_flag.exists():
+            emp_flag.write_text("1", encoding="utf-8")
+            print(json.dumps({"ok": False, "code": 13, "dispatch_mode": "reuse_failed", "pool_all_busy": False, "error": "no idle slot found"}))
+            sys.exit(13)
     if cmd == "dispatch" and os.environ.get("FAKE_DISPATCH_INVALID_CONVS"):
         inv = json.loads(os.environ["FAKE_DISPATCH_INVALID_CONVS"])
         print(json.dumps({"ok": False, "code": 13, "dispatch_mode": "reuse_failed", "pool_all_busy": False, "invalid_convs": inv, "error": "已登记槽位目录不匹配"}))
@@ -114,16 +120,21 @@ if cmd in ("dispatch", "continue-conv"):
     m = re.search(r"((?:\.geminidock-tasks|\.gemini-task)/[^\s/]+)", prompt)
     if m:
         res_path = Path(mount_dir) / m.group(1) / "result.md"
-        if os.environ.get("FAKE_STREAM_SLOW") == "1" and cmd == "dispatch":
+        if os.environ.get("FAKE_BARE_DONE_ONCE") == "1" and cmd == "dispatch":
+            res_path.write_text("DONE\n", encoding="utf-8")
+        elif os.environ.get("FAKE_STREAM_SLOW") == "1" and cmd == "dispatch":
             res_path.write_text("Line 1\n", encoding="utf-8")
         elif os.environ.get("FAKE_HOLD_DISPATCH") == "1" and cmd == "dispatch":
             res_path.write_text("Working...\n", encoding="utf-8")
         else:
-            tag = "Turn 2" if "追问" in prompt else "Turn 1"
+            tag = "Turn 2" if ("追问" in prompt or "交付自检补全" in prompt) else "Turn 1"
             res_path.write_text(f"Result {tag}\nDONE\n", encoding="utf-8")
     out_obj = {"ok": True, "code": 0, "conv_id": cid, "mount_dir": mount_dir}
     if model_req:
-        out_obj.update({"model_name": model_req, "model_tier": f"{model_req}，选择模型", "model_switched": True})
+        if os.environ.get("FAKE_DISPATCH_QUOTA_FALLBACK") == "1" and model_req.lower() in ("carbon", "strongest"):
+            out_obj.update({"model_name": "Neon", "model_tier": "Neon，选择模型", "model_switched": True, "model_warning": "Carbon 已达到上限，已自动降级为 Neon"})
+        else:
+            out_obj.update({"model_name": model_req, "model_tier": f"{model_req}，选择模型", "model_switched": True})
     if cmd == "dispatch":
         out_obj["dispatch_mode"] = "reuse"
     else:
@@ -206,6 +217,12 @@ if cmd == "prepare-pool-slot":
     cid = f"sidebar.conversation.c_newslot_{cnt:03d}"
     log({"cmd": cmd, "dir": target, "conv_id": cid})
     print(json.dumps({"ok": True, "code": 0, "mount_dir": target, "target_dir": target, "conv_id": cid, "dispatch_mode": "prepare_pool"}))
+    sys.exit(0)
+
+if cmd == "composer-ready":
+    has_draft = os.environ.get("FAKE_HAS_DRAFT") == "1"
+    log({"cmd": cmd, "composer_has_draft": has_draft})
+    print(json.dumps({"ok": True, "code": 0, "gemini_running": True, "composer_ready": True, "composer_has_draft": has_draft, "composer_draft_len": 12 if has_draft else 0}))
     sys.exit(0)
 
 if cmd == "stop-conv":
@@ -1892,6 +1909,239 @@ print(json.dumps({"ok": True, "code": 0, "oneshot": True}))
                 mcp_server.DaemonClient(self.state_dir).call("shutdown", {}, timeout_sec=2.0, auto_start=False)
             except Exception:
                 pass
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_daemon_auto_prepare_on_empty_pool_uses_widest_ancestor_mount(self):
+        """零槽位时 auto_prepare=True 自动挑选最宽已授权父目录建槽并完成派发。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        self._write_pool({})
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_DISPATCH_EMPTY_ONCE")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev), str(self.proj_app)])
+        os.environ["FAKE_DISPATCH_EMPTY_ONCE"] = "1"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            sub = daemon.handle_rpc("submit_task", {
+                "dir": str(self.proj_app),
+                "brief_text": "Auto prepare test",
+                "auto_prepare": True,
+                "no_reserve": True,
+            })
+            self.assertTrue(sub.get("ok"), sub)
+            self.assertTrue(sub.get("auto_prepared_slot"), sub)
+            self.assertEqual(os.path.realpath(sub["mount_dir"]), str(self.parent_dev.resolve()))
+            logs = [json.loads(ln) for ln in self.log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            prep_logs = [e for e in logs if e.get("cmd") == "prepare-pool-slot"]
+            self.assertEqual(len(prep_logs), 1, logs)
+            self.assertEqual(os.path.realpath(prep_logs[0]["dir"]), str(self.parent_dev.resolve()))
+            daemon.handle_rpc("wait_task", {"task_id": sub["task_id"], "max_wait_sec": 5.0})
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_daemon_model_quota_cooldown_routes_strongest_to_neon(self):
+        """Carbon 触及限额后，冷却期内 strongest/carbon 请求直接路由到 neon，免重复撞限额。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid = "sidebar.conversation.c_quota_01"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_DISPATCH_QUOTA_FALLBACK", "GEMINI_DOCK_MODEL_COOLDOWN_SEC")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_DISPATCH_QUOTA_FALLBACK"] = "1"
+        os.environ["GEMINI_DOCK_MODEL_COOLDOWN_SEC"] = "600"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            s1 = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Plan 1", "mode": "plan", "no_reserve": True})
+            self.assertTrue(s1.get("ok"), s1)
+            daemon.handle_rpc("wait_task", {"task_id": s1["task_id"], "max_wait_sec": 5.0})
+            self.assertIn("carbon", daemon._active_model_cooldowns())
+
+            os.environ["FAKE_DISPATCH_QUOTA_FALLBACK"] = "0"
+            s2 = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Plan 2", "mode": "plan", "no_reserve": True})
+            self.assertTrue(s2.get("ok"), s2)
+            self.assertEqual(s2.get("model_name"), "neon")
+            self.assertEqual(s2.get("model_routed_from"), "strongest")
+            daemon.handle_rpc("wait_task", {"task_id": s2["task_id"], "max_wait_sec": 5.0})
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_daemon_select_candidates_prefers_fresh_ancestor_over_stale_exact(self):
+        """精确挂载槽位已老化(stale)时，优先选择新鲜(fresh)祖先父目录暖槽。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid_stale_exact = "sidebar.conversation.c_stale_exact"
+        cid_fresh_anc = "sidebar.conversation.c_fresh_anc"
+        self._write_pool({
+            cid_stale_exact: {"mount_dir": str(self.proj_app.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 12, "last_used_ts": 1.0},
+            cid_fresh_anc: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": 1.0},
+        })
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            with daemon._locked_pool() as pool:
+                eff_mount, pref, excl = daemon._select_candidates(
+                    pool,
+                    str(self.proj_app),
+                    str(self.proj_app.resolve()),
+                    [str(self.parent_dev), str(self.proj_app)],
+                )
+            self.assertEqual(eff_mount, str(self.parent_dev.resolve()))
+            self.assertEqual(pref, [cid_fresh_anc])
+            self.assertIn(cid_stale_exact, excl)
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+
+    def test_daemon_task_profile_auto_context_and_git_delivery_summary(self):
+        """自动注入画像协议与 Git 上下文，并在 wait_task 返回 changed_files / diff_stat / followup_recommended。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        subprocess.run(["git", "-C", str(self.proj_app), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.proj_app), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.proj_app), "config", "user.name", "Tester"], check=True, capture_output=True)
+        tracked = self.proj_app / "app.py"
+        tracked.write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.proj_app), "add", "app.py"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.proj_app), "commit", "-m", "init"], check=True, capture_output=True)
+
+        cid = "sidebar.conversation.c_prof_01"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HOLD_DISPATCH")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_HOLD_DISPATCH"] = "1"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            sub_res = daemon.handle_rpc("submit_task", {
+                "dir": str(self.proj_app),
+                "brief_text": "请联网检索并核实官方文档",
+                "mode": "plan",
+                "no_reserve": True,
+            })
+            self.assertEqual(sub_res.get("task_type"), "research")
+            daemon.handle_rpc("cancel_task", {"task_id": sub_res["task_id"]})
+
+            sub_imp = daemon.handle_rpc("submit_task", {
+                "dir": str(self.proj_app),
+                "brief_text": "修改 app.py",
+                "mode": "default",
+                "no_reserve": True,
+            })
+            self.assertEqual(sub_imp.get("task_type"), "implement")
+            with daemon._tasks_lock:
+                rec = daemon._tasks[sub_imp["task_id"]]
+            brief_written = rec.brief_path.read_text(encoding="utf-8")
+            self.assertIn("【执行协议·工程实现】", brief_written)
+            self.assertIn("【项目实时上下文】", brief_written)
+            tracked.write_text("x = 2\n", encoding="utf-8")
+            rec.result_path.write_text("已修改 app.py\nDONE\n", encoding="utf-8")
+            w = daemon.handle_rpc("wait_task", {"task_id": sub_imp["task_id"], "max_wait_sec": 5.0})
+            self.assertEqual(w.get("status"), "done", w)
+            self.assertIn("app.py", w.get("changed_files") or [])
+            self.assertIn("1 file changed", w.get("diff_stat") or "")
+            self.assertTrue(w.get("followup_recommended"))
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_daemon_bare_done_triggers_single_empty_result_recovery(self):
+        """result.md 仅写了 DONE 且正文为空时自动触发 1 轮交付自检补全。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid = "sidebar.conversation.c_bare_01"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_BARE_DONE_ONCE", "GEMINI_DOCK_POLL_FILE_SEC")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_BARE_DONE_ONCE"] = "1"
+        os.environ["GEMINI_DOCK_POLL_FILE_SEC"] = "0.1"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            sub = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Bare done check", "no_reserve": True})
+            self.assertTrue(sub.get("ok"), sub)
+            w = daemon.handle_rpc("wait_task", {"task_id": sub["task_id"], "max_wait_sec": 8.0})
+            self.assertEqual(w.get("status"), "done", w)
+            self.assertIn("Result Turn 2", w.get("result") or "")
+            logs = [json.loads(ln) for ln in self.log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            cont_logs = [e for e in logs if e.get("cmd") == "continue-conv"]
+            self.assertEqual(len(cont_logs), 1, logs)
+            self.assertIn("交付自检补全", cont_logs[0]["prompt"])
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_daemon_idle_maintenance_rotates_stale_slot_and_skips_draft(self):
+        """空闲维护在无草稿时静默轮换老化槽位并补充暖槽，有草稿时跳过不破坏输入。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid_stale = "sidebar.conversation.c_idle_stale"
+        self._write_pool({
+            cid_stale: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 12, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HAS_DRAFT", "GEMINI_DOCK_ENABLE_IDLE_MAINT", "GEMINI_DOCK_IDLE_ROTATE_INTERVAL_SEC")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["GEMINI_DOCK_ENABLE_IDLE_MAINT"] = "1"
+        os.environ["GEMINI_DOCK_IDLE_ROTATE_INTERVAL_SEC"] = "10"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            os.environ["FAKE_HAS_DRAFT"] = "1"
+            daemon._idle_pool_maintenance(time.time() + 100.0)
+            with daemon._locked_pool() as p1:
+                self.assertIn(cid_stale, p1.get("conversations", {}))
+
+            os.environ["FAKE_HAS_DRAFT"] = "0"
+            daemon._idle_pool_maintenance(time.time() + 200.0)
+            with daemon._locked_pool() as p2:
+                self.assertNotIn(cid_stale, p2.get("conversations", {}))
+                self.assertGreaterEqual(len(p2.get("conversations", {})), 1)
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
             for k, v in old_env.items():
                 if v is None:
                     os.environ.pop(k, None)
