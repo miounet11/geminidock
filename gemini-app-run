@@ -4285,6 +4285,318 @@ def cmd_gc(args) -> int:
     return 0
 
 
+DEFAULT_REPO_URL = os.environ.get("GEMINIDOCK_REPO_URL") or "https://github.com/miounet11/geminidock.git"
+DEFAULT_REPO_REF = os.environ.get("GEMINIDOCK_REF") or "main"
+
+
+def _default_install_dir() -> Path:
+    raw = os.environ.get("GEMINIDOCK_DIR") or os.environ.get("GEMINI_APP_KIT_DIR") or ""
+    if raw.strip():
+        return Path(raw).expanduser().resolve()
+    return (Path.home() / ".local" / "share" / "geminidock").resolve()
+
+
+def _read_installed_version(install_dir: Path | None = None) -> str:
+    candidates = []
+    if install_dir is not None:
+        candidates.append(install_dir / "VERSION")
+    candidates.append(SCRIPT_DIR / "VERSION")
+    for vf in candidates:
+        try:
+            if vf.is_file():
+                v = vf.read_text(encoding="utf-8", errors="ignore").strip()
+                if v:
+                    return v
+        except OSError:
+            pass
+    return "3.1.0"
+
+
+def _read_install_meta(install_dir: Path) -> dict:
+    mf = install_dir / ".install-meta.json"
+    if not mf.is_file():
+        return {}
+    try:
+        d = json.loads(mf.read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _parse_semver(ver: str) -> tuple:
+    m = re.match(r"^\s*v?(\d+)\.(\d+)\.(\d+)", str(ver or ""))
+    if not m:
+        return ()
+    return tuple(int(g) for g in m.groups())
+
+
+def _github_owner_repo(repo_url: str) -> tuple[str, str] | None:
+    m = re.match(r"^https://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$", str(repo_url or "").strip())
+    if not m:
+        return None
+    return m.group(1), m.group(2)
+
+
+def _fetch_remote_version(repo_url: str, ref: str, source_dir: Path | None = None) -> str:
+    if source_dir is not None:
+        vf = source_dir / "VERSION"
+        if vf.is_file():
+            return vf.read_text(encoding="utf-8", errors="ignore").strip()
+        return ""
+    import urllib.request
+    gh = _github_owner_repo(repo_url)
+    if gh:
+        owner, repo = gh
+        raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{ref}/VERSION"
+        req = urllib.request.Request(raw_url, headers={"User-Agent": "GeminiDock-Updater"})
+        try:
+            with urllib.request.urlopen(req, timeout=10.0) as resp:
+                return resp.read().decode("utf-8", errors="ignore").strip()
+        except Exception:
+            pass
+    repo_p = Path(repo_url).expanduser()
+    if repo_p.exists() and shutil.which("git"):
+        try:
+            out = subprocess.check_output(
+                ["git", "-C", str(repo_p), "show", f"{ref}:VERSION"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=10.0,
+            ).strip()
+            if out:
+                return out
+        except Exception:
+            pass
+    return ""
+
+
+def _sync_managed_source(managed_src: Path, repo_url: str, ref: str) -> tuple[bool, str]:
+    managed_src.parent.mkdir(parents=True, exist_ok=True)
+    if shutil.which("git"):
+        try:
+            if (managed_src / ".git").exists():
+                subprocess.run(["git", "-C", str(managed_src), "remote", "set-url", "origin", repo_url], check=False, capture_output=True, text=True, timeout=10.0)
+                subprocess.run(["git", "-C", str(managed_src), "fetch", "--tags", "--prune", "origin"], check=True, capture_output=True, text=True, timeout=90.0)
+                target = ""
+                for cand in (f"refs/remotes/origin/{ref}^{{commit}}", f"{ref}^{{commit}}", "FETCH_HEAD^{commit}"):
+                    p = subprocess.run(["git", "-C", str(managed_src), "rev-parse", "--verify", cand], capture_output=True, text=True, timeout=5.0)
+                    if p.returncode == 0 and p.stdout.strip():
+                        target = p.stdout.strip()
+                        break
+                if target:
+                    subprocess.run(["git", "-C", str(managed_src), "checkout", "--force", target], check=True, capture_output=True, text=True, timeout=30.0)
+                    subprocess.run(["git", "-C", str(managed_src), "clean", "-fd"], check=True, capture_output=True, text=True, timeout=30.0)
+                    return True, ""
+            else:
+                if managed_src.exists():
+                    shutil.rmtree(managed_src, ignore_errors=True)
+                p = subprocess.run(["git", "clone", "--depth", "1", "--branch", ref, repo_url, str(managed_src)], capture_output=True, text=True, timeout=90.0)
+                if p.returncode == 0:
+                    return True, ""
+                shutil.rmtree(managed_src, ignore_errors=True)
+                p2 = subprocess.run(["git", "clone", repo_url, str(managed_src)], capture_output=True, text=True, timeout=90.0)
+                if p2.returncode == 0:
+                    p3 = subprocess.run(["git", "-C", str(managed_src), "checkout", "--force", ref], capture_output=True, text=True, timeout=30.0)
+                    if p3.returncode == 0:
+                        return True, ""
+        except Exception as exc:
+            git_err = str(exc)
+        else:
+            git_err = "git 同步失败"
+    else:
+        git_err = "未检测到 git"
+
+    gh = _github_owner_repo(repo_url)
+    if gh:
+        import tarfile
+        import tempfile
+        import urllib.request
+        owner, repo = gh
+        tar_url = f"https://github.com/{owner}/{repo}/archive/{ref}.tar.gz"
+        try:
+            with tempfile.TemporaryDirectory(prefix="geminidock-src-") as tmp:
+                tar_path = Path(tmp) / "src.tar.gz"
+                req = urllib.request.Request(tar_url, headers={"User-Agent": "GeminiDock-Updater"})
+                with urllib.request.urlopen(req, timeout=45.0) as resp:
+                    tar_path.write_bytes(resp.read())
+                with tarfile.open(tar_path, "r:gz") as tf:
+                    tf.extractall(tmp)
+                extracted = [p for p in Path(tmp).iterdir() if p.is_dir() and (p / "install.sh").is_file()]
+                if extracted:
+                    if managed_src.exists():
+                        shutil.rmtree(managed_src, ignore_errors=True)
+                    shutil.move(str(extracted[0]), str(managed_src))
+                    return True, ""
+        except Exception as exc:
+            return False, f"{git_err}; tarball 回退失败: {exc}"
+    return False, git_err
+
+
+def cmd_version(args) -> int:
+    install_dir = _default_install_dir()
+    ver = _read_installed_version(install_dir)
+    meta = _read_install_meta(install_dir)
+    daemon_ver = ""
+    if _use_daemon():
+        try:
+            h = _daemon_client().call("health", timeout_sec=2.0)
+            if isinstance(h, dict):
+                daemon_ver = str(h.get("version") or "")
+        except Exception:
+            pass
+    payload = {
+        "ok": True,
+        "version": ver,
+        "daemon_version": daemon_ver,
+        "install_dir": str(install_dir),
+        "meta": meta,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        suffix = f" (daemon v{daemon_ver})" if daemon_ver else ""
+        print(f"GeminiDock v{ver}{suffix} [{install_dir}]")
+    return 0
+
+
+def cmd_upgrade(args) -> int:
+    install_dir = _default_install_dir()
+    meta = _read_install_meta(install_dir)
+    old_ver = _read_installed_version(install_dir)
+    repo_url = (getattr(args, "repo", "") or meta.get("repo_url") or DEFAULT_REPO_URL).strip()
+    ref = (getattr(args, "ref", "") or meta.get("repo_ref") or DEFAULT_REPO_REF).strip() or "main"
+    source_raw = (getattr(args, "source_dir", "") or "").strip()
+    source_dir = Path(source_raw).expanduser().resolve() if source_raw else None
+
+    if getattr(args, "check", False):
+        remote_ver = _fetch_remote_version(repo_url, ref, source_dir=source_dir)
+        cur_t = _parse_semver(old_ver)
+        rem_t = _parse_semver(remote_ver)
+        if remote_ver and cur_t and rem_t:
+            up_to_date = rem_t <= cur_t
+        elif remote_ver:
+            up_to_date = remote_ver == old_ver
+        else:
+            up_to_date = False
+        payload = {
+            "ok": bool(remote_ver),
+            "installed_version": old_ver,
+            "remote_version": remote_ver,
+            "up_to_date": up_to_date,
+            "repo_url": repo_url,
+            "ref": ref,
+            "install_dir": str(install_dir),
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        elif not remote_ver:
+            eprint(f"检查更新失败：无法从 {source_dir or repo_url} ({ref}) 读取 VERSION")
+        elif up_to_date:
+            print(f"已是最新版本: GeminiDock v{old_ver} (remote={remote_ver})")
+        else:
+            print(f"发现新版本: v{old_ver} -> v{remote_ver}（运行 geminidock upgrade 即可一键升级）")
+        return 0 if remote_ver else 1
+
+    if getattr(args, "dry_run", False):
+        target_src = str(source_dir or Path(os.environ.get("GEMINIDOCK_SRC_DIR") or (install_dir / "src")))
+        payload = {
+            "ok": True,
+            "dry_run": True,
+            "installed_version": old_ver,
+            "repo_url": repo_url,
+            "ref": ref,
+            "source_dir": target_src,
+            "install_dir": str(install_dir),
+        }
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"[dry-run] 将从 {repo_url} ({ref}) 同步到 {target_src} 并原地升级 {install_dir}")
+        return 0
+
+    if source_dir is not None:
+        if not (source_dir / "install.sh").is_file():
+            eprint(f"错误：源码目录缺少 install.sh: {source_dir}")
+            return 2
+        run_src = source_dir
+    else:
+        managed_src = Path(os.environ.get("GEMINIDOCK_SRC_DIR") or meta.get("managed_src_dir") or (install_dir / "src")).expanduser()
+        if not getattr(args, "json", False):
+            print(f"正在检查并同步 GeminiDock ({repo_url} @ {ref})...")
+        sync_ok, sync_err = _sync_managed_source(managed_src, repo_url, ref)
+        if not sync_ok:
+            if args.json:
+                print(json.dumps({"ok": False, "error": f"同步源码失败: {sync_err}"}, ensure_ascii=False, indent=2))
+            else:
+                eprint(f"错误：同步源码失败: {sync_err}")
+            return 1
+        run_src = managed_src
+
+    cmd = [
+        "bash",
+        str(run_src / "install.sh"),
+        "--add-path",
+        "--prefix",
+        str(install_dir),
+        "--skip-check",
+        "--repo",
+        repo_url,
+        "--ref",
+        ref,
+    ]
+    if getattr(args, "no_agents", False):
+        cmd.append("--no-agents")
+    else:
+        cmd.append("--with-agents")
+    if getattr(args, "force_compile", False):
+        cmd.append("--force-compile")
+    if os.environ.get("GEMINIDOCK_UPGRADE_NO_COMPILE") == "1":
+        cmd.append("--no-compile")
+
+    inst_proc = subprocess.run(cmd, text=True, capture_output=bool(getattr(args, "json", False)))
+    if inst_proc.returncode != 0:
+        if args.json:
+            print(json.dumps({
+                "ok": False,
+                "error": "install.sh 执行失败",
+                "returncode": inst_proc.returncode,
+                "stdout": inst_proc.stdout,
+                "stderr": inst_proc.stderr,
+            }, ensure_ascii=False, indent=2))
+        return int(inst_proc.returncode)
+
+    new_ver = _read_installed_version(install_dir)
+    daemon_health = {}
+    if _use_daemon():
+        try:
+            daemon_health = _daemon_client().call("health", timeout_sec=5.0)
+        except Exception:
+            daemon_health = {}
+
+    doctor_rc = None
+    doctor_script = install_dir / "scripts" / "doctor.sh"
+    if not getattr(args, "skip_doctor", False) and not getattr(args, "json", False) and doctor_script.is_file():
+        print("")
+        doctor_rc = subprocess.run(["bash", str(doctor_script)], text=True).returncode
+
+    payload = {
+        "ok": True,
+        "old_version": old_ver,
+        "new_version": new_ver,
+        "install_dir": str(install_dir),
+        "source_dir": str(run_src),
+        "daemon_version": daemon_health.get("version") if isinstance(daemon_health, dict) else "",
+        "daemon_ok": bool(daemon_health.get("ok")) if isinstance(daemon_health, dict) else False,
+        "doctor_rc": doctor_rc,
+    }
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print("")
+        print(f"✓ GeminiDock 升级完成: v{old_ver} -> v{new_ver}（daemon v{payload['daemon_version'] or new_ver}）")
+    return 0
+
+
 def cmd_fleet(args) -> int:
     spec_raw = (getattr(args, "spec", None) or "").strip()
     if not spec_raw:
@@ -4341,8 +4653,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "release-slot", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "set-model", "wait", "gc", "fleet"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / release-slot / dismiss-backup-prompt / conv-health / rename-conv / read-model / set-model / wait / gc / fleet",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "release-slot", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "set-model", "wait", "gc", "fleet", "upgrade", "update", "version"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / release-slot / dismiss-backup-prompt / conv-health / rename-conv / read-model / set-model / wait / gc / fleet / upgrade / version",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 或 wait 使用，传入目录或 task_id 列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
@@ -4372,7 +4684,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rotate-stale", action="store_true", help="配合 prepare-pool 使用，先摘除目标挂载下已标为 stale 的旧槽再新建")
     p.add_argument("--any", action="store_true", help="配合 wait 使用，任一任务完成即返回")
     p.add_argument("--keep-days", type=float, default=7.0, help="配合 gc 使用，保留最近多少天的任务状态与交接目录（默认 7）")
-    p.add_argument("--dry-run", action="store_true", help="配合 gc 使用，仅预览不删除")
+    p.add_argument("--dry-run", action="store_true", help="配合 gc / upgrade 使用，仅预览不修改")
+    p.add_argument("--check", action="store_true", help="配合 upgrade 使用，仅检查远端最新版本")
+    p.add_argument("--ref", default="", help="配合 upgrade 使用，指定升级分支或 Tag（默认 main）")
+    p.add_argument("--repo", default="", help="配合 upgrade 使用，指定源码 Git 仓库地址")
+    p.add_argument("--source-dir", default="", help="配合 upgrade 使用，直接从本地源码目录就地安装")
+    p.add_argument("--no-agents", action="store_true", help="配合 upgrade 使用，跳过宿主 Agent 配置同步")
+    p.add_argument("--skip-doctor", action="store_true", help="配合 upgrade 使用，升级后跳过 doctor.sh 体检")
+    p.add_argument("--force-compile", action="store_true", help="配合 upgrade 使用，强制重新编译 gemini-ax-helper")
+    p.add_argument("--force", action="store_true", help="配合 upgrade 使用，即使版本相同也强制重装修复")
     p.add_argument("--wait-sec", type=float, default=None, help="配合 connect-folder / setup-roots 使用，等待用户在官方选择框完成授权的秒数（默认 120）")
     p.add_argument("--check-only", action="store_true", help="配合 connect-folder / setup-roots 使用，仅检查是否已关联，不唤起选择器")
     p.add_argument("--timeout", type=float, default=None, help="等待超时（派发任务默认 15 分钟；wait 子命令默认 1800 秒）")
@@ -4441,6 +4761,10 @@ def main() -> int:
         return cmd_gc(args)
     if args.command == "fleet":
         return cmd_fleet(args)
+    if args.command in ("upgrade", "update"):
+        return cmd_upgrade(args)
+    if args.command == "version":
+        return cmd_version(args)
     if args.command == "conv-activity":
         cid_norm = normalize_conv_id(args.conv_id or "")
         if not cid_norm:

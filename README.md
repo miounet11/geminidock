@@ -16,6 +16,17 @@
 
 ---
 
+## v3.1.0 真·一条命令安装 / 内置 `geminidock upgrade` 自升级 + 历史残留自愈
+
+- **远程一行安装（新机/旧机直接切换，无需提示词）**：
+  `curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash`
+  自动克隆或同步官方源码至 `~/.local/share/geminidock/src`、本机编译 `gemini-ax-helper`、重启守护进程并自动幂等接入全部已安装宿主。
+- **永久一条命令自升级（`geminidock upgrade` / `geminidock version`）**：后续每次迭代升级只需运行 `geminidock upgrade`（支持 `--check`、`--ref`、`--dry-run`），自动拉取新版、更新宿主配置、清理失败槽位与旧记录并跑 `doctor.sh`。
+- **历史错误升级自愈**：自动清理错放的 `~/.gemini/config/skills/gemini-app`、去重宿主规则中的重复块与遗留无版本旧片段、去重 `~/.codex/config.toml` 重复表项、备份重置损坏的 `conv_pool.json`、清孤儿进程与 `~/.local/share/geminidock/.git`。
+- **智能免重启（`cmp -s`）**：`mcp_server.py` 与 `ax_helper.swift` 内容未变更时保留原文件与签名，不触发 macOS TCC 重授权也不误报重启宿主。
+
+---
+
 ## v3.0.0 Clavue-ACP 同级高并发 Fleet 引擎（4×–6×提速 + 自动验收修复）
 
 - **同仓多路真并发（`write_scope` + 弹性扩槽至 6 并发）**：同一仓库多任务只要 `write_scope` 互不重叠即可**真正并发执行**，槽满自动弹性建槽（上限 6 并发），彻底告别 25 分钟单路瓶颈。
@@ -131,17 +142,20 @@ Gemini.app 的任务（Task）模式目前**不支持单独调节思考强度（
 
 ## 四步快速上手
 
-### 第 1 步：下载并安装 / 原地升级到 v2.0.0
+### 第 1 步：一条命令安装或原地升级到最新版（推荐）
 
 ```bash
-git clone https://github.com/miounet11/geminidock.git
-cd geminidock
-bash install.sh --add-path
+# 新机或任意旧机，直接运行这一条命令（自动安装、接好全部宿主并修复历史升级残留）：
+curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash
+
+# 以后每次迭代升级，永久只需这一条命令：
+geminidock upgrade
 ```
 
 > [!TIP]
-> - **已有老版本（v1.x）原地升级**：在原仓库目录 `git pull --ff-only origin main` 后再执行 `bash install.sh --add-path && bash scripts/setup-agent.sh --agent all`，会自动优雅停止旧 `geminidockd`、本机重编 `gemini-ax-helper` 并保留/更新所有宿主配置（自动生成 `.bak` 备份）。
-> - **多台 Mac 一键给 Grok Build / Agent 升级**：直接复制 [docs/multi-mac-prompt.md](docs/multi-mac-prompt.md) 里的完整提示词发给目标机器上的 Grok Build 即可。
+> - 也可手动克隆安装：`git clone https://github.com/miounet11/geminidock.git && cd geminidock && bash install.sh --add-path --with-agents`。
+> - 只读检查是否有新版：`geminidock upgrade --check`；查看当前版本与来源：`geminidock version`。
+> - 仍习惯发提示词给远程 Agent 代劳？见 [docs/multi-mac-prompt.md](docs/multi-mac-prompt.md)。
 > - `install.sh` 会将核心文件安装到 `~/.local/share/geminidock`，使用本机 `swiftc` 干净编译 `gemini-ax-helper`（无 Gatekeeper 隔离），并创建 `geminidock`、`gemini-app-run`、`geminidock-acp`、`geminidockd` 软链到 `~/.local/bin`。
 
 ### 第 2 步：一键接入你的宿主 Agent

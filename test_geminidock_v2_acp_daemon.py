@@ -2455,7 +2455,7 @@ print(json.dumps({"ok": True, "code": 0, "oneshot": True}))
 
             send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
             r1 = recv_until(1)
-            self.assertEqual(r1["result"]["agentInfo"]["version"], "3.0.0")
+            self.assertEqual(r1["result"]["agentInfo"]["version"], "3.1.0")
             send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
             send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(self.proj_app)}})
             sid = recv_until(2)["result"]["sessionId"]

@@ -58,6 +58,26 @@ if [[ -x "$INSTALL_DIR/gemini-app-run" ]]; then
 else
   fail "未安装 $INSTALL_DIR/gemini-app-run（请先运行 bash install.sh）"
 fi
+if [[ -f "$INSTALL_DIR/fleet_engine.py" ]]; then
+  ok "Fleet 编排引擎就绪: $INSTALL_DIR/fleet_engine.py"
+else
+  fail "缺少 $INSTALL_DIR/fleet_engine.py（运行 geminidock upgrade 修复）"
+fi
+if [[ -f "$INSTALL_DIR/.install-meta.json" ]]; then
+  META_INFO="$(python3 - "$INSTALL_DIR/.install-meta.json" <<'PY' 2>/dev/null || true
+import json, sys
+from pathlib import Path
+try:
+    d = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    print(f"mode={d.get('bootstrap_mode','?')},ref={d.get('repo_ref','?')},commit={d.get('git_commit') or '-'}")
+except Exception:
+    pass
+PY
+)"
+  if [[ -n "$META_INFO" ]]; then
+    ok "安装来源元信息: ${META_INFO}"
+  fi
+fi
 
 if [[ -L "$HOME/.local/bin/geminidock" && -L "$HOME/.local/bin/gemini-app-run" ]]; then
   ok "CLI 软链就绪: geminidock & gemini-app-run (~/.local/bin)"
@@ -365,6 +385,7 @@ if [[ -f "$INSTALL_DIR/VERSION" ]]; then
 fi
 RULES_FOUND=0
 OUTDATED_RULES=""
+DUP_RULES=""
 for rf in \
   "$HOME/.gemini/config/AGENTS.md" \
   "$HOME/.cursor/rules/geminidock-commands.mdc" \
@@ -375,6 +396,10 @@ for rf in \
 do
   if [[ -f "$rf" ]] && grep -Fq "GEMINIDOCK_COMMANDS_BEGIN" "$rf" 2>/dev/null; then
     RULES_FOUND=$((RULES_FOUND + 1))
+    BEGIN_CNT="$(grep -c "GEMINIDOCK_COMMANDS_BEGIN" "$rf" 2>/dev/null || echo 0)"
+    if [[ "$BEGIN_CNT" -gt 1 ]]; then
+      DUP_RULES="${DUP_RULES} ${rf}"
+    fi
     if [[ -n "$EXPECTED_VER" ]] && ! grep -Fq "GEMINIDOCK_COMMANDS_BEGIN v${EXPECTED_VER}" "$rf" 2>/dev/null; then
       OUTDATED_RULES="${OUTDATED_RULES} ${rf}"
     fi
@@ -382,8 +407,11 @@ do
 done
 if [[ "$RULES_FOUND" -gt 0 ]]; then
   ok "已在 ${RULES_FOUND} 个宿主全局规则文件中启用命令前缀规则 (gp:/gr:/g:/gf:/gs:)"
+  if [[ -n "${DUP_RULES// /}" ]]; then
+    warn "以下宿主全局规则存在重复的 GEMINIDOCK 规则块:${DUP_RULES}（运行 geminidock upgrade 自动去重修复）"
+  fi
   if [[ -n "${OUTDATED_RULES// /}" ]]; then
-    warn "以下宿主全局规则版本落后于 v${EXPECTED_VER}:${OUTDATED_RULES}（请运行 bash ${INSTALL_DIR}/scripts/setup-agent.sh --agent all 同步最新最佳实践）"
+    warn "以下宿主全局规则版本落后于 v${EXPECTED_VER}:${OUTDATED_RULES}（请运行 geminidock upgrade 或 bash ${INSTALL_DIR}/scripts/setup-agent.sh --agent all 同步）"
   fi
 else
   warn "尚未在任何宿主全局规则中安装命令前缀规则（运行 bash scripts/setup-agent.sh --agent all）"

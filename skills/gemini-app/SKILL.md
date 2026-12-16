@@ -3,7 +3,7 @@ name: gemini-app
 description: 把代码编写、重构、只读规划、代码审查、联网调研或排查任务派给本机 Gemini 桌面版（Task 模式）在后台并发执行，支持异步 submit/wait/steer/cancel、ACP v1 协议与同对话追问。
 ---
 
-# 用本机 Gemini App 当后台并行子代理（v3.0.0 Clavue-ACP 同级高并发 Fleet + 自动验收修复）
+# 用本机 Gemini App 当后台并行子代理（v3.1.0 Clavue-ACP 同级高并发 Fleet + 一键自升级）
 
 当需要把任务分派给本机 `/Applications/Gemini.app` 的 Task 模式处理时，优先使用 **`gemini-app` MCP v2（异步并发 + 自动排队）** 或 **`clavue` 原生 ACP Peer（`gemini-desktop`）**，也可直接调用 `gemini-app-run` CLI。
 
@@ -14,7 +14,7 @@ description: 把代码编写、重构、只读规划、代码审查、联网调�
 2. **宿主机 `verify_cmd` + 自动修复闭环**：可写任务传入 `verify_cmd` 与 `max_repair_turns=2`，`geminidockd` 自动挂载完整 Node/nvm/Go/Homebrew PATH 跑验证，失败或越界 `write_scope` 时自动同会话修到绿。
 3. **零感知热身与顶层父目录暖槽**：只连顶层工作目录（`geminidock connect-folder --dir ~/dev`）并预建 3–4 个暖槽；`v3.0.0` 支持零槽位自动建槽、弹性扩槽、多信号工作区保活（锁屏写文件也不误杀）与空闲静默轮换老化槽。**禁止要求用户为单个子项目手工新建零散会话。**
 4. **联网深度调研（`gw:` / `task_type="research"`）**：激活 Gemini.app 原生 `google:search` / `google:browse` 查最新一手官方文档并返回真实来源 URL。
-5. **坏槽自愈 & 多 Mac 避坑**：遇残留异常先 `release_slot(conv_id="all_failed")`；多 Mac 同账号按 `machine_id` 隔离；Clavue worktree 禁放 `/tmp`。
+5. **坏槽自愈 & 一键升级**：遇残留异常先 `release_slot(conv_id="all_failed")`；多 Mac 同账号按 `machine_id` 隔离；Clavue worktree 禁放 `/tmp`；本机升级直接运行 `geminidock upgrade`（新机一行安装：`curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash`）。
 
 ## 适用与分工建议
 - **主动让 Gemini 桌面端参与的 5 类高频场景**：

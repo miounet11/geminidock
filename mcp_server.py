@@ -55,7 +55,19 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-SERVER_INFO = {"name": "gemini-app", "version": "3.0.0"}
+def _read_version() -> str:
+    vf = SCRIPT_DIR / "VERSION"
+    try:
+        if vf.is_file():
+            v = vf.read_text(encoding="utf-8", errors="ignore").strip()
+            if v:
+                return v
+    except OSError:
+        pass
+    return "3.1.0"
+
+
+SERVER_INFO = {"name": "gemini-app", "version": _read_version()}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [

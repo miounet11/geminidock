@@ -2,6 +2,17 @@
 
 本项目所有重要变更均记录于此。
 
+## [3.1.0] - 2026-12-16
+
+### 真·一条命令安装、内置 `geminidock upgrade` 自升级与历史残留自愈
+- **远程一行安装（`curl -fsSL .../install.sh | bash`）**：`install.sh` 整包封装为 `main()` 并内置管道自举，无本地源码时自动将仓库同步至 `~/.local/share/geminidock/src`（支持 GitHub Archive tarball 无 `git` 兜底），安装完成后自动幂等运行 `setup-agent.sh --agent all --allow-none`。
+- **内置 `geminidock upgrade` / `update` / `version`**：在 `gemini-app-run` 与 `scripts/shell-shortcuts.sh`（`gupgrade`）新增原生自升级子命令，支持 `--check`、`--ref`、`--repo`、`--source-dir`、`--dry-run`、`--no-agents`、`--skip-doctor`、`--force-compile` 与 `--json`；从 `.install-meta.json` 追踪安装来源，永远不污染用户的开发仓库。
+- **历史错误升级自愈**：
+  - `install.sh` 新增同路径防自我覆盖保护、迁出误置安装目录的 `.git`、优雅停旧版 `geminidockd`、仅清理 `PPID=1` 真正孤儿进程（绝不误杀宿主应用活跃 MCP）、自动备份重置损坏的 `conv_pool.json`、清理历史错放 `~/.gemini/config/skills/gemini-app`。
+  - `scripts/setup-agent.sh` 自动去重全局规则中重复的 `GEMINIDOCK_COMMANDS_BEGIN...END` 块与遗留无版本旧片段、去重 `~/.codex/config.toml` 中重复的 `[mcp_servers.gemini-app]` 表项、仅在内容变化时才写 `.bak` 备份。
+  - `scripts/doctor.sh` 新增 `fleet_engine.py` 校验、`.install-meta.json` 展示与重复规则块检测。
+- **智能免重启与 TCC 签名保护**：`install.sh` 通过 `cmp -s` 比对 `mcp_server.py` 与 `ax_helper.swift`——内容未变更时保留原文件时间戳并复用本机已编译的 `gemini-ax-helper`，既避免破坏 macOS 辅助功能签名，也避免每次升级误报“必须重启宿主”；`mcp_server.py` / `acp_server.py` / `geminidockd.py` 统一从 `VERSION` 动态读取版本号。
+
 ## [3.0.0] - 2026-12-16
 
 ### Clavue-ACP 同级高并发 Fleet 引擎与自动验收修复

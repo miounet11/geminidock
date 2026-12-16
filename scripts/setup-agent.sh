@@ -4,6 +4,7 @@ set -euo pipefail
 AGENT=""
 DRY_RUN=0
 NO_RULES=0
+ALLOW_NONE=0
 INSTALL_DIR="${GEMINIDOCK_DIR:-${GEMINI_APP_KIT_DIR:-$HOME/.local/share/geminidock}}"
 
 usage() {
@@ -25,6 +26,7 @@ usage() {
   --dry-run        仅打印将要修改的文件与内容，不写入磁盘
   --no-rules       不向全局规则文件写入命令前缀规则（--no-agents-md 为兼容别名）
   --no-agents-md   --no-rules 的兼容别名
+  --allow-none     配合 --agent all 使用，未检测到任何宿主时提示后返回 0
   --prefix <dir>   指定 GeminiDock 安装目录（默认 ~/.local/share/geminidock）
   -h, --help       显示帮助
 EOF
@@ -37,6 +39,7 @@ while [[ $# -gt 0 ]]; do
       AGENT="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --no-rules|--no-agents-md) NO_RULES=1; shift ;;
+    --allow-none) ALLOW_NONE=1; shift ;;
     --prefix)
       if [[ $# -lt 2 ]]; then echo "错误：--prefix 需要指定目录" >&2; exit 2; fi
       INSTALL_DIR="$2"; shift 2 ;;
@@ -114,14 +117,23 @@ rules_text = Path(sys.argv[2]).read_text(encoding="utf-8").strip()
 frontmatter = sys.argv[3].strip()
 
 if dest_path.is_file():
-    shutil.copy2(dest_path, dest_path.with_name(dest_path.name + ".bak"))
     existing = dest_path.read_text(encoding="utf-8")
 else:
     existing = ""
 
-pattern = re.compile(r"(?ms)<!--\s*GEMINIDOCK_COMMANDS_BEGIN.*?<!--\s*GEMINIDOCK_COMMANDS_END\s*-->")
-if pattern.search(existing):
-    new_text = pattern.sub(rules_text, existing, count=1)
+pattern = re.compile(r"(?ms)<!--\s*GEMINIDOCK_COMMANDS_BEGIN.*?<!--\s*GEMINIDOCK_COMMANDS_END\s*-->\s*")
+matches = list(pattern.finditer(existing))
+if matches:
+    # 替换首个标记块并去重多余的历史重复块
+    pieces = []
+    last = 0
+    for idx, m in enumerate(matches):
+        pieces.append(existing[last:m.start()])
+        if idx == 0:
+            pieces.append(rules_text + "\n")
+        last = m.end()
+    pieces.append(existing[last:])
+    new_text = "".join(pieces)
 elif existing.strip():
     new_text = existing.rstrip() + "\n\n" + rules_text + "\n"
 else:
@@ -130,18 +142,31 @@ else:
     else:
         new_text = rules_text + "\n"
 
-if not new_text.endswith("\n"):
-    new_text += "\n"
-dest_path.write_text(new_text, encoding="utf-8")
+# 清理同文件内遗留的无版本标记旧片段（如历史 AGENTS-snippet 整段），保留用户其他自定义规则
+legacy_snippet_re = re.compile(
+    r"(?ms)^## 使用 Gemini App 当后台并行子代理[^\n]*\n(?:(?!^##\s)(?!<!--\s*GEMINIDOCK_COMMANDS_BEGIN).*\n?)*"
+)
+new_text = legacy_snippet_re.sub("", new_text)
+new_text = re.sub(r"\n{3,}", "\n\n", new_text).strip() + "\n"
+
+if new_text != existing:
+    if dest_path.is_file():
+        shutil.copy2(dest_path, dest_path.with_name(dest_path.name + ".bak"))
+    dest_path.write_text(new_text, encoding="utf-8")
 PY
   echo "✓ 已安装命令前缀规则: ${dest}"
 }
 
 install_shared_skill() {
   local dest="$HOME/.agents/skills/gemini-app"
+  local legacy_skill="$HOME/.gemini/config/skills/gemini-app"
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] 将安装 Skill 到 ${dest}（供 Antigravity 与 Codex 共用；刻意不放入 ~/.gemini/config/skills/ 以防 Gemini App 套娃）"
     return
+  fi
+  if [[ -e "$legacy_skill" || -L "$legacy_skill" ]]; then
+    rm -rf "$legacy_skill"
+    echo "✓ 已清理历史错误路径 ~/.gemini/config/skills/gemini-app（防 Gemini.app 误读套娃）"
   fi
   mkdir -p "$dest"
   cp -R "$SKILL_SRC/." "$dest/"
@@ -163,9 +188,10 @@ import json, shutil, sys
 from pathlib import Path
 cfg_path, py_bin, srv_path, env_path = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 data = {}
+old_text = ""
 if cfg_path.is_file():
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    old_text = cfg_path.read_text(encoding="utf-8")
+    data = json.loads(old_text)
     if not isinstance(data, dict):
         data = {}
 servers = data.setdefault("mcpServers", {})
@@ -174,7 +200,11 @@ servers["gemini-app"] = {
     "args": [srv_path],
     "env": {"PATH": env_path},
 }
-cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+new_text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+if new_text != old_text:
+    if cfg_path.is_file():
+        shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
+    cfg_path.write_text(new_text, encoding="utf-8")
 PY
   echo "✓ 已写入 Antigravity MCP: ${cfg}（重启 Antigravity 生效）"
   install_command_rules_block "$HOME/.gemini/config/AGENTS.md"
@@ -215,19 +245,30 @@ block = (
 )
 
 if cfg_path.is_file():
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".toml.bak"))
     text = cfg_path.read_text(encoding="utf-8")
 else:
     text = ""
 
 pattern = re.compile(r"(?ms)^\[mcp_servers\.gemini-app\]\s*\n.*?(?=^\[|\Z)")
-if pattern.search(text):
-    new_text = pattern.sub(block + "\n", text, count=1)
+matches = list(pattern.finditer(text))
+if matches:
+    pieces = []
+    last = 0
+    for idx, m in enumerate(matches):
+        pieces.append(text[last:m.start()])
+        if idx == 0:
+            pieces.append(block + "\n")
+        last = m.end()
+    pieces.append(text[last:])
+    new_text = re.sub(r"\n{3,}", "\n\n", "".join(pieces)).rstrip() + "\n"
 else:
     sep = "\n\n" if text and not text.endswith("\n\n") else ("\n" if text and not text.endswith("\n") else "")
     new_text = text + sep + block
 
-cfg_path.write_text(new_text, encoding="utf-8")
+if new_text != text:
+    if cfg_path.is_file():
+        shutil.copy2(cfg_path, cfg_path.with_suffix(".toml.bak"))
+    cfg_path.write_text(new_text, encoding="utf-8")
 PY
   echo "✓ 已写入 Codex MCP: ${cfg}（重启 Codex / ChatGPT 桌面端生效）"
 
@@ -274,9 +315,10 @@ import json, shutil, sys
 from pathlib import Path
 cfg_path, py_bin, srv_path, env_path = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 data = {}
+old_text = ""
 if cfg_path.is_file():
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    old_text = cfg_path.read_text(encoding="utf-8")
+    data = json.loads(old_text)
     if not isinstance(data, dict):
         data = {}
 servers = data.setdefault("mcpServers", {})
@@ -285,7 +327,11 @@ servers["gemini-app"] = {
     "args": [srv_path],
     "env": {"PATH": env_path},
 }
-cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+new_text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+if new_text != old_text:
+    if cfg_path.is_file():
+        shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
+    cfg_path.write_text(new_text, encoding="utf-8")
 PY
   echo "✓ 已写入 Cursor MCP: ${cfg}（重启 Cursor 生效）"
   install_command_rules_block "$HOME/.cursor/rules/geminidock-commands.mdc" $'---\ndescription: GeminiDock command-prefix routing rules\nalwaysApply: true\n---'
@@ -311,9 +357,10 @@ cfg_path, py_bin, srv_path, env_path, peer_path, acp_path = (
     Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], Path(sys.argv[5]), sys.argv[6]
 )
 data = {}
+old_text = ""
 if cfg_path.is_file():
-    shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    old_text = cfg_path.read_text(encoding="utf-8")
+    data = json.loads(old_text)
     if not isinstance(data, dict):
         data = {}
 servers = data.setdefault("mcpServers", {})
@@ -322,7 +369,11 @@ servers["gemini-app"] = {
     "args": [srv_path],
     "env": {"PATH": env_path},
 }
-cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+new_text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+if new_text != old_text:
+    if cfg_path.is_file():
+        shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
+    cfg_path.write_text(new_text, encoding="utf-8")
 
 peer_doc = {
     "id": "gemini-desktop",
@@ -407,6 +458,10 @@ case "$AGENT" in
       setup_grok; FOUND=1
     fi
     if [[ "$FOUND" -eq 0 ]]; then
+      if [[ "$ALLOW_NONE" -eq 1 ]]; then
+        echo "提示：未自动检测到 Antigravity / Codex / Claude Code / Cursor / Clavue / Grok，跳过宿主自动接入。"
+        exit 0
+      fi
       echo "未自动检测到 Antigravity / Codex / Claude Code / Cursor / Clavue / Grok，请显式指定 --agent <target>。" >&2
       exit 1
     fi

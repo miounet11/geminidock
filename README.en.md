@@ -25,31 +25,39 @@ Turn the native macOS **`/Applications/Gemini.app` (Task Mode)** into a zero-pop
 
 ---
 
-## Quick Start (4 Steps)
+## Quick Start (One-Command Install & Self-Upgrade)
 
 ```bash
-# 1. Clone or upgrade (Apple Silicon + macOS 15+, compiles native Swift AX helper locally)
+# One-command remote install or legacy repair (Apple Silicon + macOS 15+, auto-wires all detected host agents)
+curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash
+
+# All future upgrades on any Mac:
+geminidock upgrade
+# Check for updates without modifying anything:
+geminidock upgrade --check
+```
+
+Or clone manually:
+```bash
 git clone https://github.com/miounet11/geminidock.git
 cd geminidock
-bash install.sh --add-path
+bash install.sh --add-path --with-agents
+```
 
-# 2. Wire up Antigravity / Codex / Claude Code / Cursor / Clavue / Grok Build
-bash scripts/setup-agent.sh --agent all
-
-# 3. Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility
+Then finish first-time macOS permissions & parent folder mount:
+```bash
+# 1. Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility
 #    Add ~/.local/share/geminidock/gemini-ax-helper AND your host app(s):
 #    Antigravity.app / ChatGPT.app (Codex) / Warp.app / Terminal.app / Cursor.app
 #    (If a host app was updated, remove it with '-' and re-add with '+')
 
-# 4. Connect your parent folder (e.g. ~/dev):
-#    Either run `geminidock connect-folder --dir ~/dev` (opens Gemini's official folder picker and waits for Allow),
-#    or drag ~/dev from Finder onto the Gemini.app window, then pre-warm 3 slots and verify:
+# 2. Connect your parent folder (e.g. ~/dev) and pre-warm 3 slots:
 geminidock connect-folder --dir ~/dev
 geminidock prepare-pool --dir ~/dev --count 3
-bash scripts/doctor.sh
+bash ~/.local/share/geminidock/scripts/doctor.sh
 ```
 
-Restart your host app (`⌘Q` and reopen) to load the `gemini-app` MCP v2.3.0 tools (`submit` with `queue_if_busy`/`priority`/`serialize_repo_writes`, `wait` with `until_done` default, `wait_any`, `steer`, `cancel`, `pool_status`, `prepare_pool` with `rotate_stale`, `set_model`, `release_slot`, `dispatch`, `followup`, `status`), zero-polling `geminidock wait` / `geminidock gc` CLI, command-prefix global rules (`gp:`, `gr:`, `g:`, `g[carbon]:`, `gf:`, `gs:`), multi-Mac `machine_id` slot isolation, and two-stage autonomous model switching, or probe the native Clavue ACP peer via `clavue acp-fleet probe --peer gemini-desktop`. For multi-Mac Grok Build upgrades, see [docs/multi-mac-prompt.md](docs/multi-mac-prompt.md).
+In v3.1.0+, `geminidock upgrade` handles source sync, native `swiftc` compilation (skipped automatically when `ax_helper.swift` is unchanged to preserve macOS TCC trust), legacy state repair, `setup-agent.sh --agent all`, failed-slot cleanup, and `doctor.sh`. It only asks you to restart host apps when `mcp_server.py` actually changed.
 
 ---
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GeminiDock v3.0.0 终端快捷命令（兼容 Bash 3.2+ 与 zsh）
+# GeminiDock v3.1.0 终端快捷命令（兼容 Bash 3.2+ 与 zsh）
 # 用法：在 ~/.zshrc 或 ~/.bashrc 中添加：
 #   [ -f ~/.local/share/geminidock/scripts/shell-shortcuts.sh ] && source ~/.local/share/geminidock/scripts/shell-shortcuts.sh
 
@@ -167,6 +167,13 @@ gs() {
   local bin
   bin="$(_geminidock_bin)"
   "${bin}" pool-status
+}
+
+# 一键迭代升级：gupgrade [--check]
+gupgrade() {
+  local bin
+  bin="$(_geminidock_bin)"
+  "${bin}" upgrade "$@"
 }
 
 # 后台切模型：gmodel [carbon|neon|hydrogen]

@@ -27,8 +27,20 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from geminidockd import DaemonClient, normalize_conv_id  # noqa: E402
 
+def _read_version() -> str:
+    vf = SCRIPT_DIR / "VERSION"
+    try:
+        if vf.is_file():
+            v = vf.read_text(encoding="utf-8", errors="ignore").strip()
+            if v:
+                return v
+    except OSError:
+        pass
+    return "3.1.0"
+
+
 ACP_PROTOCOL_VERSION = 1
-SERVER_VERSION = "3.0.0"
+SERVER_VERSION = _read_version()
 
 _STDOUT_LOCK = threading.Lock()
 

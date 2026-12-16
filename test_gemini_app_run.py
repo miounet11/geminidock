@@ -3605,6 +3605,231 @@ function run(argv) {
         self.assertEqual(pref, ["sidebar.conversation.c_fresh"])
         self.assertIn("sidebar.conversation.c_stale", excl)
 
+    def _make_local_git_remote(self, tmp_path: Path, ver: str = "3.1.0") -> tuple[Path, Path]:
+        import shutil
+        repo_root = Path(__file__).resolve().parent
+        work = tmp_path / "upstream-work"
+        bare = tmp_path / "upstream.git"
+        work.mkdir(parents=True, exist_ok=True)
+        for fname in (
+            "VERSION", "gemini-app-run", "ax_helper.swift", "run_status.py",
+            "geminidockd.py", "fleet_engine.py", "acp_server.py", "mcp_server.py",
+            "setup-mcp.sh", "install.sh", "uninstall.sh", "README.md",
+            "README.en.md", "README.txt", "MAIN-USE.md", "AGENTS-snippet.md", "LICENSE",
+            "gemini-ax-helper",
+        ):
+            src = repo_root / fname
+            if src.exists():
+                shutil.copy2(src, work / fname)
+        for dname in ("skills", "scripts", "templates", "examples", "docs"):
+            sdir = repo_root / dname
+            if sdir.is_dir():
+                shutil.copytree(sdir, work / dname, dirs_exist_ok=True)
+        (work / "VERSION").write_text(ver + "\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-b", "main"], cwd=str(work), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(work), check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=str(work), check=True, capture_output=True)
+        subprocess.run(["git", "add", "."], cwd=str(work), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", f"v{ver}"], cwd=str(work), check=True, capture_output=True)
+        subprocess.run(["git", "clone", "--bare", str(work), str(bare)], check=True, capture_output=True)
+        return work, bare
+
+    def test_install_sh_pipe_bootstrap_cmp_s_and_in_place_safety(self):
+        """install.sh 管道自举、cmp -s 保留 mtime 与安装目录原地执行防自我删除。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            home.mkdir()
+            install_dir = home / ".local" / "share" / "geminidock"
+            state_dir = tmp / "state"
+            state_dir.mkdir()
+            _, bare = self._make_local_git_remote(tmp, ver="3.1.0")
+
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["GEMINI_APP_RUN_STATE_DIR"] = str(state_dir)
+            env["GEMINIDOCK_DIR"] = str(install_dir)
+            env["GEMINI_APP_RUN_USE_DAEMON"] = "0"
+
+            script_bytes = (Path(__file__).resolve().parent / "install.sh").read_text(encoding="utf-8")
+            p1 = subprocess.run(
+                [
+                    "bash", "-s", "--",
+                    "--repo", str(bare),
+                    "--ref", "main",
+                    "--prefix", str(install_dir),
+                    "--no-compile",
+                    "--skip-check",
+                    "--no-agents",
+                ],
+                input=script_bytes,
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            self.assertEqual(p1.returncode, 0, p1.stdout + "\n" + p1.stderr)
+            self.assertEqual((install_dir / "VERSION").read_text(encoding="utf-8").strip(), "3.1.0")
+            self.assertTrue((install_dir / "fleet_engine.py").is_file())
+            self.assertTrue((install_dir / "src" / ".git").is_dir())
+            meta = json.loads((install_dir / ".install-meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["bootstrap_mode"], "pipe")
+            self.assertEqual(meta["version"], "3.1.0")
+
+            mcp_mtime_1 = (install_dir / "mcp_server.py").stat().st_mtime
+            time.sleep(0.05)
+
+            p2 = subprocess.run(
+                [
+                    "bash", str(install_dir / "src" / "install.sh"),
+                    "--prefix", str(install_dir),
+                    "--no-compile",
+                    "--skip-check",
+                    "--no-agents",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            self.assertEqual(p2.returncode, 0, p2.stdout + "\n" + p2.stderr)
+            mcp_mtime_2 = (install_dir / "mcp_server.py").stat().st_mtime
+            self.assertEqual(mcp_mtime_1, mcp_mtime_2)
+            self.assertIn("无需重启宿主应用", p2.stdout)
+
+            # 在安装目录原地运行 install.sh 绝不能把 skills/scripts/templates 删空
+            p3 = subprocess.run(
+                [
+                    "bash", str(install_dir / "install.sh"),
+                    "--prefix", str(install_dir),
+                    "--no-compile",
+                    "--skip-check",
+                    "--no-agents",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            self.assertEqual(p3.returncode, 0, p3.stdout + "\n" + p3.stderr)
+            self.assertTrue((install_dir / "skills" / "gemini-app" / "SKILL.md").is_file())
+            self.assertTrue((install_dir / "scripts" / "setup-agent.sh").is_file())
+            self.assertTrue((install_dir / "templates" / "command-rules.md").is_file())
+
+    def test_install_sh_repairs_legacy_skill_corrupt_pool_and_duplicate_rules(self):
+        """install.sh 与 setup-agent.sh 自动修复历史错放 skill、损坏 conv_pool.json 与重复规则/TOML 表。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            install_dir = home / ".local" / "share" / "geminidock"
+            state_dir = tmp / "state"
+            state_dir.mkdir(parents=True)
+            (install_dir / ".git").mkdir(parents=True)
+            (home / ".gemini" / "config" / "skills" / "gemini-app").mkdir(parents=True)
+            (home / ".gemini" / "config" / "skills" / "gemini-app" / "SKILL.md").write_text("legacy", encoding="utf-8")
+            (home / ".codex").mkdir(parents=True)
+            (home / ".codex" / "AGENTS.md").write_text(
+                "# Custom Header\nKeep me.\n\n"
+                "<!-- GEMINIDOCK_COMMANDS_BEGIN v2.2.0 -->\nold1\n<!-- GEMINIDOCK_COMMANDS_END -->\n\n"
+                "## 使用 Gemini App 当后台并行子代理\nold snippet line\n\n"
+                "<!-- GEMINIDOCK_COMMANDS_BEGIN v2.3.2 -->\nold2\n<!-- GEMINIDOCK_COMMANDS_END -->\n",
+                encoding="utf-8",
+            )
+            (home / ".codex" / "config.toml").write_text(
+                'model = "gpt-5"\n\n'
+                '[mcp_servers.gemini-app]\ncommand = "/old/py"\nargs = ["/old/mcp.py"]\n\n'
+                '[mcp_servers.gemini-app]\ncommand = "/old2/py"\nargs = ["/old2/mcp.py"]\n',
+                encoding="utf-8",
+            )
+            (state_dir / "conv_pool.json").write_text("{corrupt json", encoding="utf-8")
+
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["GEMINI_APP_RUN_STATE_DIR"] = str(state_dir)
+            env["GEMINIDOCK_DIR"] = str(install_dir)
+            env["GEMINI_APP_RUN_USE_DAEMON"] = "0"
+
+            repo_root = Path(__file__).resolve().parent
+            p = subprocess.run(
+                [
+                    "bash", str(repo_root / "install.sh"),
+                    "--prefix", str(install_dir),
+                    "--no-compile",
+                    "--skip-check",
+                    "--with-agents",
+                ],
+                text=True,
+                capture_output=True,
+                env=env,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + "\n" + p.stderr)
+            self.assertFalse((install_dir / ".git").exists())
+            self.assertTrue(any(p.name.startswith(".git.legacy.bak.") for p in install_dir.iterdir()))
+            self.assertFalse((home / ".gemini" / "config" / "skills" / "gemini-app").exists())
+            self.assertEqual(json.loads((state_dir / "conv_pool.json").read_text(encoding="utf-8")), {})
+            self.assertTrue(any(p.name.startswith("conv_pool.json.corrupt.") for p in state_dir.iterdir()))
+
+            agents_text = (home / ".codex" / "AGENTS.md").read_text(encoding="utf-8")
+            self.assertIn("Keep me.", agents_text)
+            self.assertEqual(agents_text.count("GEMINIDOCK_COMMANDS_BEGIN"), 1)
+            self.assertIn("GEMINIDOCK_COMMANDS_BEGIN v3.1.0", agents_text)
+            self.assertNotIn("使用 Gemini App 当后台并行子代理", agents_text)
+
+            toml_text = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
+            self.assertIn('model = "gpt-5"', toml_text)
+            self.assertEqual(toml_text.count("[mcp_servers.gemini-app]"), 1)
+            self.assertIn(str(install_dir / "mcp_server.py"), toml_text)
+
+    def test_cli_version_and_upgrade_end_to_end_local_repo(self):
+        """geminidock version / upgrade --check / upgrade 原地升级全链路（隔离测试环境）。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            home.mkdir()
+            install_dir = home / ".local" / "share" / "geminidock"
+            install_dir.mkdir(parents=True)
+            state_dir = tmp / "state"
+            state_dir.mkdir()
+            (install_dir / "VERSION").write_text("3.0.0\n", encoding="utf-8")
+            _, bare = self._make_local_git_remote(tmp, ver="3.1.0")
+
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["GEMINI_APP_RUN_STATE_DIR"] = str(state_dir)
+            env["GEMINIDOCK_DIR"] = str(install_dir)
+            env["GEMINI_APP_RUN_USE_DAEMON"] = "0"
+            env["GEMINIDOCK_UPGRADE_NO_COMPILE"] = "1"
+
+            p_chk = subprocess.run(
+                [sys.executable, str(CLI_BIN), "upgrade", "--check", "--repo", str(bare), "--ref", "main", "--json"],
+                text=True, capture_output=True, env=env,
+            )
+            self.assertEqual(p_chk.returncode, 0, p_chk.stderr)
+            chk = json.loads(p_chk.stdout)
+            self.assertTrue(chk["ok"])
+            self.assertFalse(chk["up_to_date"])
+            self.assertEqual(chk["installed_version"], "3.0.0")
+            self.assertEqual(chk["remote_version"], "3.1.0")
+
+            p_up = subprocess.run(
+                [
+                    sys.executable, str(CLI_BIN),
+                    "upgrade", "--repo", str(bare), "--ref", "main",
+                    "--skip-doctor", "--no-agents", "--json",
+                ],
+                text=True, capture_output=True, env=env,
+            )
+            self.assertEqual(p_up.returncode, 0, p_up.stdout + "\n" + p_up.stderr)
+            up = json.loads(p_up.stdout)
+            self.assertTrue(up["ok"])
+            self.assertEqual(up["old_version"], "3.0.0")
+            self.assertEqual(up["new_version"], "3.1.0")
+
+            p_ver = subprocess.run(
+                [sys.executable, str(home / ".local" / "bin" / "geminidock"), "version", "--json"],
+                text=True, capture_output=True, env=env,
+            )
+            self.assertEqual(p_ver.returncode, 0, p_ver.stderr)
+            ver_obj = json.loads(p_ver.stdout)
+            self.assertEqual(ver_obj["version"], "3.1.0")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

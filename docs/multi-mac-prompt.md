@@ -1,40 +1,35 @@
-# 多机一键安装 / 原地升级 GeminiDock v3.0.0 提示词（通用 Agent）
+# 多机一键安装 / 一键自升级 GeminiDock v3.1.0
 
-将下面整段提示词直接粘贴到另一台 Mac（无论是全新安装，还是已安装旧版需要原地升级）的 Agent 对话框中执行：
+从 **v3.1.0** 起，不再需要给 Agent 发送长段提示词来“找目录 → pull → install → setup-agent → doctor”。直接在终端运行一条原生命令即可：
+
+## 方式 A：纯命令一键安装 / 升级（推荐）
+
+### 1. 新机安装或旧机一次性切换
+```bash
+curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash
+```
+- 自动同步官方最新源码到 `~/.local/share/geminidock/src`（无 `git` 时自动回退下载 GitHub Archive）；
+- 自动清理历史错误安装残留（错放的 `~/.gemini/config/skills/gemini-app`、重复规则块、遗留无版本片段、损坏的 `conv_pool.json`、孤儿进程等）；
+- 自动本机编译 `gemini-ax-helper`（源码未变更时跳过重编以保留 macOS TCC 辅助功能权限）；
+- 自动重启最新版 `geminidockd` 并幂等更新本机所有已安装宿主配置（Antigravity / Codex / Claude Code / Cursor / Clavue / Grok Build）。
+
+### 2. 以后每次迭代升级（永久只需这一条命令）
+```bash
+geminidock upgrade
+```
+- 仅检查是否有新版本：`geminidock upgrade --check`
+- 查看当前安装版本与来源：`geminidock version`
+
+---
+
+## 方式 B：仍希望发给另一台 Mac 的 Agent 代劳（可选极简提示词）
 
 ```text
-在这台 Mac 上安装或原地升级 GeminiDock 到最新 v3.0.0（对齐 Clavue-ACP 高并发引擎：支持 `write_scope` 同仓真并发、DAG `lanes` + APFS CoW 隔离、弹性扩槽至 6 并发、宿主机 `verify_cmd` 自动修复闭环、多信号工作区保活与全部稳定性修复）：
+请在这台 Mac 上直接运行以下命令把 GeminiDock 安装或升级到最新 v3.1.0 并自愈历史残留：
 
-1. 获取最新 v3.0.0 源码（注意 `~/.local/share/geminidock` 是安装目录，不是 git 仓库）：
-   - 先检查 `~/.local/src/geminidock` 或本机已有的 `miounet11/geminidock` git 仓库目录；
-   - 若已有该仓库目录，先备份/stash 本地未提交改动（如有），然后执行：
-     `git fetch --tags origin && git checkout main && git pull --ff-only origin main`
-   - 若本机尚未克隆过，执行：
-     `mkdir -p ~/.local/src && git clone https://github.com/miounet11/geminidock.git ~/.local/src/geminidock`
-   - 确认 `cat VERSION` 输出 `3.0.0`（或 `git describe --tags --exact-match` 为 `v3.0.0`）。
-
-2. 编译原生 Swift AX Helper 并原地安装（会自动停掉旧版 `geminidockd`、部署 `fleet_engine.py`、编译 `~/.local/share/geminidock/gemini-ax-helper`、预启动新版守护进程并跑 `gemini-app-run check`）：
-   - 在源码目录执行：`bash install.sh`
-   - 校验 `cat ~/.local/share/geminidock/VERSION` 输出 `3.0.0`。
-
-3. 幂等更新全部已安装宿主的 MCP / ACP / Codex 超时配置 / Skill / v3.0.0 默认最佳实践全局规则：
-   - 执行：`bash ~/.local/share/geminidock/scripts/setup-agent.sh --agent all`
-
-4. 清理历史坏槽并做全套体检与实时自检：
-   - 执行：
-     `~/.local/bin/geminidock release-slot --all-failed`
-     `~/.local/bin/geminidock gc`
-     `bash ~/.local/share/geminidock/scripts/doctor.sh`
-   - 跑一次只读实时 AX & 守护进程健康检查：
-     `~/.local/share/geminidock/gemini-ax-helper check`
-     `~/.local/share/geminidock/gemini-ax-helper read-model`
-     `~/.local/share/geminidock/gemini-ax-helper composer-ready --include-draft`
-     `python3 -c 'import sys, json; sys.path.insert(0, "'"$HOME"'/.local/share/geminidock"); from geminidockd import DaemonClient; print(json.dumps(DaemonClient().call("health"), ensure_ascii=False))'`
-   - 确认 `version` 为 `"3.0.0"`、`ok` 为 `true`，且 `doctor.sh` 未提示全局规则版本落后。
-
-5. 冒烟验证（在源码目录）：
-   - 运行 `python3 -m unittest test_geminidock_v2_acp_daemon.py` 与 `python3 -m unittest test_gemini_app_run.py`，确认全部通过。
-   - 提醒我重启已打开的宿主应用（Antigravity / Codex / Claude Code / Cursor / Clavue）以加载新版 `mcp_server.py` 与全局规则。
-
-完成后给我一份简明结果报告（`VERSION`、daemon `health` 版本与 `machine_id`、已更新的宿主列表、`doctor.sh` 与单测结果，以及是否需要补充 macOS 辅助功能授权或重启宿主）。
+1. 若本机已有 `geminidock upgrade` 子命令，直接执行：
+   `geminidock upgrade`
+2. 若当前版本还没有 `upgrade` 子命令（或全新安装），直接执行官方一键安装/升级命令：
+   `curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash`
+3. 然后运行 `bash ~/.local/share/geminidock/scripts/doctor.sh` 与 `geminidock version --json`，确认输出 `version` 为 `"3.1.0"` 且 `FAIL=0`。若提示检测到升级前启动的 `mcp_server.py` 进程，提醒我重启对应宿主应用；若提示 `MCP 接口未变更，无需重启宿主应用`，则无需重启。
 ```
