@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GeminiDock v2.4.0 终端快捷命令（兼容 Bash 3.2+ 与 zsh）
+# GeminiDock v3.0.0 终端快捷命令（兼容 Bash 3.2+ 与 zsh）
 # 用法：在 ~/.zshrc 或 ~/.bashrc 中添加：
 #   [ -f ~/.local/share/geminidock/scripts/shell-shortcuts.sh ] && source ~/.local/share/geminidock/scripts/shell-shortcuts.sh
 
@@ -133,6 +133,23 @@ gw() {
     return 2
   fi
   "${bin}" wait "$@" --all --timeout 1800
+}
+
+# 一键多路 DAG 并发：gfleet <spec.json> [shared|cow]
+gfleet() {
+  local bin spec iso
+  bin="$(_geminidock_bin)"
+  spec="${1:-}"
+  iso="${2:-}"
+  if [ -z "${spec}" ]; then
+    echo "用法: gfleet <fleet-spec.json> [shared|cow]"
+    return 2
+  fi
+  if [ -n "${iso}" ]; then
+    "${bin}" fleet --spec "${spec}" --isolation "${iso}"
+  else
+    "${bin}" fleet --spec "${spec}"
+  fi
 }
 
 # 一键自愈：gfix [父目录]

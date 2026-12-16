@@ -16,6 +16,15 @@
 
 ---
 
+## v3.0.0 Clavue-ACP 同级高并发 Fleet 引擎（4×–6×提速 + 自动验收修复）
+
+- **同仓多路真并发（`write_scope` + 弹性扩槽至 6 并发）**：同一仓库多任务只要 `write_scope` 互不重叠即可**真正并发执行**，槽满自动弹性建槽（上限 6 并发），彻底告别 25 分钟单路瓶颈。
+- **原生 DAG 多路编排 + APFS CoW 隔离（`fleet_engine.py`）**：`submit(dir=..., lanes=[...], isolation="cow"|"shared")` 与 `geminidock fleet --spec ...` 支持拓扑波次并行、`<mount>/.geminidock-workspaces/` APFS 极速零拷贝隔离克隆与按 `write_scope` 原子回落。
+- **宿主机 `verify_cmd` + 自动修复闭环**：`geminidockd` 自动发现 `~/.nvm`/Go/Homebrew PATH 并在宿主机跑单测，失败或越界修改自动带报错同会话修到绿（最多 `max_repair_turns=2` 轮）。
+- **多信号工作区保活 & 根治 exit 16 / 老化槽叠加（Closes #4, #5）**：`result.md` 尚未生成或为空时默认提供 `600s` 开场静默窗口（`GEMINI_DOCK_EMPTY_RESULT_QUIET_SEC`），绝不在 30s 误发续跑打断思考；超过 `max_turns` / `backup_mb` 的 `stale` 槽位在 `conv_pool.json` 显式持久化标记并彻底排除出候选，不再把新任务叠到长对话上。
+
+---
+
 ## v2.4.0 零感知高效率迭代（零槽位自愈 / 模型冷却路由 / 画像协议 / 交付直读）
 
 - **零感知池自愈**：无可用复用槽位时自动在最宽已授权父目录建槽（`auto_prepare`）并立即派发；`_select_candidates` 优先选择新鲜祖先暖槽而非高轮次老化槽；空闲后台每 10 分钟静默轮换 1 个 `stale` 旧槽（有输入框草稿时自动跳过）并自动 `gc`。

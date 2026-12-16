@@ -3182,8 +3182,9 @@ function run(argv) {
                 "idle", "idle_with_result_grow", "idle", "idle", "busy_and_done"
             ]),
             "FAKE_CONTINUE_RESULT_DIR": str(self.child_a),
-            # 依据: 缩短假 helper 状态巡检间隔以加速单测。
+            # 依据: 缩短假 helper 状态巡检间隔并跳过开场静默窗口以加速单测。
             "GEMINI_APP_RUN_CONTINUE_CHECK_SEC": "0.2",
+            "GEMINI_DOCK_EMPTY_RESULT_QUIET_SEC": "0",
         })
         p = subprocess.run([str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
                             "--timeout", "0.2", "--poll", "0.2"], env=env,
@@ -3201,8 +3202,9 @@ function run(argv) {
                 "idle", "idle", "idle", "busy_and_done"
             ]),
             "FAKE_CONTINUE_RESULT_DIR": str(self.child_a),
-            # 依据: 缩短假 helper 状态巡检间隔以加速单测。
+            # 依据: 缩短假 helper 状态巡检间隔并跳过开场静默窗口以加速单测。
             "GEMINI_APP_RUN_CONTINUE_CHECK_SEC": "0.2",
+            "GEMINI_DOCK_EMPTY_RESULT_QUIET_SEC": "0",
         })
         p = subprocess.run([str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief),
                             "--timeout", "0.2", "--poll", "0.2"], env=env,
@@ -3583,6 +3585,25 @@ function run(argv) {
             self.assertEqual(p.returncode, 13, p.stderr)
             obj = json.loads(p.stdout.strip())
             self.assertEqual(obj.get("folder_mode"), expected, obj)
+
+    def test_cli_pool_candidates_hard_excludes_stale_slots(self):
+        """Issue #5: CLI pool_candidates_for_mount 彻底排除超过轮次上限的 stale 槽位。"""
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("gemini_app_run_mod_s", str(CLI_BIN))
+        spec = importlib.util.spec_from_loader("gemini_app_run_mod_s", loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        mount = str(self.parent_a.resolve())
+        pool = {
+            "conversations": {
+                "sidebar.conversation.c_stale": {"mount_dir": mount, "status": "idle", "busy_pid": 0, "turns": 12, "last_used_ts": 10.0, "last_done": True, "last_outcome": "done"},
+                "sidebar.conversation.c_fresh": {"mount_dir": mount, "status": "idle", "busy_pid": 0, "turns": 2, "last_used_ts": 20.0, "last_done": True, "last_outcome": "done"},
+            }
+        }
+        pref, excl = mod.pool_candidates_for_mount(pool, mount)
+        self.assertEqual(pref, ["sidebar.conversation.c_fresh"])
+        self.assertIn("sidebar.conversation.c_stale", excl)
 
 
 if __name__ == "__main__":

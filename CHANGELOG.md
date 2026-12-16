@@ -2,6 +2,16 @@
 
 本项目所有重要变更均记录于此。
 
+## [3.0.0] - 2026-12-16
+
+### Clavue-ACP 同级高并发 Fleet 引擎与自动验收修复
+- **新增 [fleet_engine.py](fleet_engine.py)（零第三方依赖）**：实现 DAG 波次拓扑校验、`write_scope` 冲突检测与越界审计、APFS Copy-on-Write (`cp -cR`) 隔离工作区（建在 `<mount>/.geminidock-workspaces/` 授权沙箱内）及原子回落，以及自动挂载 `~/.nvm`/Go/Homebrew PATH 的宿主机 `run_host_verify`。
+- **同仓 `write_scope` 真并发 & 弹性扩槽**：`_has_running_write_on_repo` 基于 `write_scopes_conflict` 判断互斥，互不重叠写任务同仓真并发；槽位全忙时自动弹性建槽（默认上限 `6` 并发，暖槽目标 `4`、空闲上限 `6`）。
+- **宿主机 `verify_cmd` + 自动修复闭环**：`_watch_task` 在交付 `DONE` 后自动执行 `write_scope` 越界审计与宿主机 `verify_cmd`，未通过时自动带报错或越界清单同会话发起 `continue-conv` 修复（默认最多 `2` 轮），返回结构化 `lane_status` / `repair_turns` / `verify_ok` / `scope_violations`。
+- **多信号工作区保活（防误杀，Closes #4）**：`_probe_task_workspace_activity` 周期探测 `~/.gemini/tasks/<short_cid>` 与 Git 实时改动文件，自动刷新活动时间戳并推送 `editing_files` / `file_activity` 实时进度；针对 `result.md` 尚未生成或正文为空的开场深度思考阶段，在 `geminidockd.py` 与 `gemini-app-run` 同步引入默认 `600s` 开场静默窗口（`GEMINI_DOCK_EMPTY_RESULT_QUIET_SEC`），窗口内绝不误发 `continue-conv` 打断思考或误判 exit 16；锁屏期间工作区持续活跃不计入 `continue_send_fails`，超时前先复核 `DONE`。
+- **老化槽位彻底剔除与自动轮换（Closes #5）**：`_select_candidates`（daemon）与 `pool_candidates_for_mount`（CLI）将超过 `max_turns`（默认 8）或 `backup_mb`（默认 200MB）的 `stale` 槽位彻底排除出 `preferred` 候选并在 `conv_pool.json` 持久化 `stale`/`stale_reason` 字段；只剩老化槽时拒绝叠加新任务，自动触发 `auto_prepare` 建新槽（或返回明确提示）。
+- **全协议打通**：`acp_server.py` 透传 `writeScope`/`verifyCmd`/`maxRepairTurns` 并推送实时文件活动；`mcp_server.py`（保持 12 工具契约不变）为 `submit` 新增 `lanes`/`isolation`/`max_concurrency`/`write_scope`/`verify_cmd`/`auto_scale`；`gemini-app-run` 新增 `fleet` 子命令与 `--write-scope`/`--verify-cmd`；`scripts/shell-shortcuts.sh` 新增 `gfleet`；`install.sh` 同步部署 `fleet_engine.py`。
+
 ## [2.4.0] - 2026-12-15
 
 ### 零感知高效率 & 最大化发挥 Gemini.app 能力

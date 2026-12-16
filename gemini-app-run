@@ -95,6 +95,12 @@ MAX_REDISPATCH_NEW_CONV = 1
 # 依据: Issue #10 — pool_all_busy 时限制最大重试次数与退避间隔，避免高频狂点侧边栏
 DEFAULT_MAX_POOL_BUSY_RETRIES = 3
 DEFAULT_POOL_BUSY_RETRY_WAIT_SECS = 10.0
+# 依据: Issue #4 — 开场 result.md 尚未生成或为空时给予 600s 思考静默窗口，避免 AX 漏报 in_progress 在 30s 误发续跑打断思考
+DEFAULT_EMPTY_RESULT_QUIET_SEC = 600.0
+# 依据: Issue #5 — 单会话轮次超上限后上下文膨胀变慢，与 geminidockd 默认上限保持一致
+DEFAULT_MAX_SLOT_TURNS = 8
+# 依据: Issue #5 — 单槽备份体积超 200MB 视为老化槽，与 geminidockd 保持一致
+DEFAULT_MAX_SLOT_BACKUP_MB = 200.0
 
 
 def get_max_pool_busy_retries() -> int:
@@ -1785,6 +1791,33 @@ def is_path_under(target: str, root: str) -> bool:
     return tc.startswith(prefix)
 
 
+def _cli_slot_is_stale(cid: str, entry: dict) -> bool:
+    if bool(entry.get("stale")):
+        return True
+    max_turns = max(1, int(os.environ.get("GEMINI_DOCK_MAX_SLOT_TURNS", str(DEFAULT_MAX_SLOT_TURNS))))
+    if int(entry.get("turns") or 0) >= max_turns:
+        return True
+    max_mb = max(0.1, float(os.environ.get("GEMINI_DOCK_MAX_SLOT_BACKUP_MB", str(DEFAULT_MAX_SLOT_BACKUP_MB))))
+    short_cid = cid.replace("sidebar.conversation.", "").strip()
+    if short_cid:
+        tasks_root = Path(os.environ.get("GEMINI_DOCK_GEMINI_TASKS_DIR", str(Path.home() / ".gemini" / "tasks")))
+        bdir = tasks_root / short_cid / "backup"
+        if bdir.is_dir():
+            total_bytes = 0
+            try:
+                for root_p, _dirs, files in os.walk(bdir):
+                    for fn in files:
+                        try:
+                            total_bytes += (Path(root_p) / fn).lstat().st_size
+                        except OSError:
+                            pass
+                        if (total_bytes / (1024.0 * 1024.0)) >= max_mb:
+                            return True
+            except OSError:
+                pass
+    return False
+
+
 def pool_candidates_for_mount(
     pool: dict,
     mount_dir: str,
@@ -1812,6 +1845,9 @@ def pool_candidates_for_mount(
         status = entry.get("status", "idle")
         bpid = int(entry.get("busy_pid") or 0)
         if status == "busy" and pid_alive(bpid):
+            excluded.append(cid)
+            continue
+        if os.environ.get("GEMINI_DOCK_EXCLUDE_STALE_SLOTS", "1").strip() != "0" and _cli_slot_is_stale(cid, entry):
             excluded.append(cid)
             continue
         last_done = entry.get("last_done")
@@ -2754,6 +2790,9 @@ def _cmd_run_via_daemon(args, project_dir: Path, brief_text: str) -> int:
         "queue_if_busy": True,
         "wait_for_slot_sec": 2.0,
         "quality_gate": bool(getattr(args, "quality_gate", False)),
+        "write_scope": [s.strip() for raw in (getattr(args, "write_scope", None) or []) for s in str(raw).split(",") if s.strip()],
+        "verify_cmd": (getattr(args, "verify_cmd", None) or "").strip(),
+        "max_repair_turns": int(getattr(args, "max_repair_turns", 2) if getattr(args, "max_repair_turns", None) is not None else 2),
         "conv_title": conv_title,
         "app_tag": app_tag,
     }
@@ -3537,7 +3576,8 @@ def cmd_run(args) -> int:
     )
 
     backup_check_sec = get_backup_check_interval_sec()
-    last_backup_check_ts = time.time()
+    wait_started_ts = time.time()
+    last_backup_check_ts = wait_started_ts
     continue_check_sec = get_continue_check_interval_sec()
     conv_lost_threshold_sec = get_conv_lost_threshold_sec()
     needs_attention_fail_sec = get_needs_attention_fail_sec()
@@ -3848,6 +3888,16 @@ def cmd_run(args) -> int:
                             continue
                         if files_moved:
                             # 侧栏暂报空闲但文件还在变化，先继续观察此件，避免重复发起写入。
+                            state["app_state"] = "working"
+                            save_state(state_file, state)
+                            continue
+                        quiet_sec = max(0.0, float(os.environ.get("GEMINI_DOCK_EMPTY_RESULT_QUIET_SEC", str(DEFAULT_EMPTY_RESULT_QUIET_SEC))))
+                        has_result_content = False
+                        try:
+                            has_result_content = result_path.is_file() and bool(result_path.read_text(encoding="utf-8", errors="replace").strip())
+                        except OSError:
+                            has_result_content = False
+                        if quiet_sec > 0.0 and not has_result_content and (time.time() - wait_started_ts) < quiet_sec:
                             state["app_state"] = "working"
                             save_state(state_file, state)
                             continue
@@ -4235,6 +4285,54 @@ def cmd_gc(args) -> int:
     return 0
 
 
+def cmd_fleet(args) -> int:
+    spec_raw = (getattr(args, "spec", None) or "").strip()
+    if not spec_raw:
+        eprint("错误：fleet 需要 --spec <fleet-spec.json>")
+        return 2
+    spec_path = Path(spec_raw).expanduser().resolve()
+    if not spec_path.is_file():
+        eprint(f"错误：找不到 fleet spec 文件: {spec_path}")
+        return 2
+    try:
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        eprint(f"错误：解析 fleet spec 失败: {exc}")
+        return 2
+    if getattr(args, "dir", None):
+        spec["dir"] = str(Path(args.dir).expanduser().resolve())
+    if getattr(args, "isolation", None):
+        spec["isolation"] = args.isolation
+    if getattr(args, "concurrency", None):
+        spec["max_concurrency"] = int(args.concurrency)
+    if getattr(args, "model", None):
+        spec["model"] = args.model
+    client = _daemon_client()
+    client.ensure_running()
+    started = client.call("fleet_run", spec, timeout_sec=60.0)
+    if not started.get("ok"):
+        if args.json:
+            print(json.dumps(started, ensure_ascii=False, indent=2))
+        else:
+            eprint(f"Fleet 启动失败：{started.get('error')}")
+        return int(started.get("code") or 2)
+    fid = str(started["fleet_id"])
+    eprint(f"[geminidock fleet] 已启动 {fid}（lanes={started.get('total_lanes')}, waves={started.get('waves')}, isolation={started.get('isolation')}）...")
+    timeout_sec = 1800.0 if args.timeout is None else max(5.0, float(args.timeout))
+    deadline = time.monotonic() + timeout_sec
+    rep: dict = started
+    while time.monotonic() < deadline:
+        rem = max(1.0, min(45.0, deadline - time.monotonic()))
+        rep = client.call("wait_fleet", {"fleet_id": fid, "max_wait_sec": rem}, timeout_sec=rem + 15.0)
+        if rep.get("done"):
+            break
+    if args.json:
+        print(json.dumps(rep, ensure_ascii=False, indent=2))
+    else:
+        print(rep.get("result") or json.dumps(rep, ensure_ascii=False, indent=2))
+    return 0 if rep.get("all_passed") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="gemini-app-run",
@@ -4243,8 +4341,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "release-slot", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "set-model", "wait", "gc"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / release-slot / dismiss-backup-prompt / conv-health / rename-conv / read-model / set-model / wait / gc",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "release-slot", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "set-model", "wait", "gc", "fleet"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / release-slot / dismiss-backup-prompt / conv-health / rename-conv / read-model / set-model / wait / gc / fleet",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 或 wait 使用，传入目录或 task_id 列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
@@ -4264,6 +4362,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--line", help="派活所属线名（未显式传 --conv-title 时可自动拼标题）")
     p.add_argument("--steer-file", help="中途插话信号文件路径（steer --now 写入，由本进程消费并停+发新指令）")
     p.add_argument("--quality-gate", action="store_true", help="启用交回自检与自动追问（最多 2 轮，仍不达标降级为 partial）")
+    p.add_argument("--write-scope", action="append", default=[], help="允许修改的文件/目录范围（可多次传入或逗号分隔，互不重叠时同仓真并发）")
+    p.add_argument("--verify-cmd", default="", help="宿主机验收命令（失败自动同会话修复）")
+    p.add_argument("--max-repair-turns", type=int, default=2, help="验收失败或越界修改时最大自动修复轮数（默认 2）")
+    p.add_argument("--spec", default="", help="配合 fleet 子命令使用的 JSON 编排文件路径")
+    p.add_argument("--isolation", choices=["shared", "cow"], default=None, help="配合 fleet 使用：shared 或 cow (APFS Copy-on-Write)")
+    p.add_argument("--concurrency", type=int, default=None, help="配合 fleet 使用：最大并发路数（默认 6）")
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
     p.add_argument("--rotate-stale", action="store_true", help="配合 prepare-pool 使用，先摘除目标挂载下已标为 stale 的旧槽再新建")
     p.add_argument("--any", action="store_true", help="配合 wait 使用，任一任务完成即返回")
@@ -4335,6 +4439,8 @@ def main() -> int:
         return cmd_wait(args)
     if args.command == "gc":
         return cmd_gc(args)
+    if args.command == "fleet":
+        return cmd_fleet(args)
     if args.command == "conv-activity":
         cid_norm = normalize_conv_id(args.conv_id or "")
         if not cid_norm:

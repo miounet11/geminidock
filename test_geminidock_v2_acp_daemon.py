@@ -120,6 +120,19 @@ if cmd in ("dispatch", "continue-conv"):
     m = re.search(r"((?:\.geminidock-tasks|\.gemini-task)/[^\s/]+)", prompt)
     if m:
         res_path = Path(mount_dir) / m.group(1) / "result.md"
+        if os.environ.get("FAKE_REPAIR_TARGET_FILE") and cmd == "continue-conv" and "自动验收修复" in prompt:
+            Path(os.environ["FAKE_REPAIR_TARGET_FILE"]).write_text("ok = True\n", encoding="utf-8")
+        if os.environ.get("FAKE_COW_WRITE_MARKER") == "1" and cmd == "dispatch":
+            mp = re.search(r"项目工作目录是\s+\S+（绝对路径\s+([^）]+)）", prompt)
+            brief_f = res_path.parent / "brief.md"
+            brief_txt = brief_f.read_text(encoding="utf-8", errors="replace") if brief_f.is_file() else ""
+            ws_m = re.search(r"写入边界 write_scope】严禁修改以下路径之外的任何文件：([^\n]+)", brief_txt)
+            if mp and ws_m:
+                wdir = Path(mp.group(1).strip())
+                rel_t = ws_m.group(1).split(",")[0].strip()
+                tgt = wdir / rel_t
+                tgt.parent.mkdir(parents=True, exist_ok=True)
+                tgt.write_text(f"written by {cid}\n", encoding="utf-8")
         if os.environ.get("FAKE_BARE_DONE_ONCE") == "1" and cmd == "dispatch":
             res_path.write_text("DONE\n", encoding="utf-8")
         elif os.environ.get("FAKE_STREAM_SLOW") == "1" and cmd == "dispatch":
@@ -1468,8 +1481,12 @@ print(json.dumps({"ok": True, "code": 0, "oneshot": True}))
             self.assertEqual(ps["conversations"][cid_cool]["last_outcome"], "done")
 
             with daemon._locked_pool() as p_snap:
-                _m, pref, _ex = daemon._select_candidates(p_snap, str(self.proj_app), str(self.parent_dev), [str(self.parent_dev)])
-            self.assertIn(pref[-1], (cid_stale, cid_big))
+                _m, pref, ex = daemon._select_candidates(p_snap, str(self.proj_app), str(self.parent_dev), [str(self.parent_dev)])
+            self.assertIn(cid_fresh, pref)
+            self.assertNotIn(cid_stale, pref)
+            self.assertNotIn(cid_big, pref)
+            self.assertIn(cid_stale, ex)
+            self.assertIn(cid_big, ex)
 
             prep = daemon.handle_rpc("prepare_pool", {"dir": str(self.parent_dev), "count": 1, "rotate_stale": True})
             self.assertTrue(prep["ok"], prep)
@@ -1728,13 +1745,14 @@ print(json.dumps({"ok": True, "code": 0, "oneshot": True}))
         self._write_pool({
             cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
         })
-        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HOLD_DISPATCH", "FAKE_FINAL_POLL_TICK_BUSY", "GEMINI_DOCK_IDLE_CONTINUE_SEC", "GEMINI_DOCK_POLL_TICK_SEC")}
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HOLD_DISPATCH", "FAKE_FINAL_POLL_TICK_BUSY", "GEMINI_DOCK_IDLE_CONTINUE_SEC", "GEMINI_DOCK_POLL_TICK_SEC", "GEMINI_DOCK_EMPTY_RESULT_QUIET_SEC")}
         os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
         os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
         os.environ["FAKE_HOLD_DISPATCH"] = "1"
         os.environ["FAKE_FINAL_POLL_TICK_BUSY"] = "1"
         os.environ["GEMINI_DOCK_IDLE_CONTINUE_SEC"] = "0.1"
         os.environ["GEMINI_DOCK_POLL_TICK_SEC"] = "0.1"
+        os.environ["GEMINI_DOCK_EMPTY_RESULT_QUIET_SEC"] = "0"
         daemon = None
         try:
             daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
@@ -2138,6 +2156,414 @@ print(json.dumps({"ok": True, "code": 0, "oneshot": True}))
             with daemon._locked_pool() as p2:
                 self.assertNotIn(cid_stale, p2.get("conversations", {}))
                 self.assertGreaterEqual(len(p2.get("conversations", {})), 1)
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_write_scope_disjoint_runs_same_repo_in_parallel_and_overlap_serializes(self):
+        """同仓互不重叠 write_scope 写任务真并发，重叠 write_scope 自动串行排队。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        c1, c2, c3 = "sidebar.conversation.c_ws_1", "sidebar.conversation.c_ws_2", "sidebar.conversation.c_ws_3"
+        self._write_pool({
+            c1: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+            c2: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 2.0},
+            c3: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 3.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HOLD_DISPATCH")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_HOLD_DISPATCH"] = "1"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            t1 = daemon.handle_rpc("submit_task", {
+                "dir": str(self.proj_app), "brief_text": "Edit src/a.py", "write_scope": ["src/a.py"], "no_reserve": True,
+            })
+            t2 = daemon.handle_rpc("submit_task", {
+                "dir": str(self.proj_app), "brief_text": "Edit src/b.py", "write_scope": ["src/b.py"], "no_reserve": True,
+            })
+            t3 = daemon.handle_rpc("submit_task", {
+                "dir": str(self.proj_app), "brief_text": "Also edit src/a.py", "write_scope": ["src/a.py"], "no_reserve": True,
+            })
+            self.assertEqual(t1.get("status"), "running", t1)
+            self.assertEqual(t2.get("status"), "running", t2)
+            self.assertEqual(t3.get("status"), "queued", t3)
+            self.assertEqual(t3.get("queue_reason"), "same_repo_write_busy", t3)
+            for tid in (t1["task_id"], t2["task_id"], t3["task_id"]):
+                daemon.handle_rpc("cancel_task", {"task_id": tid})
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_elastic_scale_up_expands_slots_for_parallel_lanes(self):
+        """槽位全忙且开启 auto_scale=True 时自动弹性建槽，并发路无需排队等待。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        c1 = "sidebar.conversation.c_scale_1"
+        self._write_pool({
+            c1: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HOLD_DISPATCH", "GEMINI_DOCK_MAX_CONCURRENT_SLOTS")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_HOLD_DISPATCH"] = "1"
+        os.environ["GEMINI_DOCK_MAX_CONCURRENT_SLOTS"] = "4"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            s1 = daemon.handle_rpc("submit_task", {
+                "dir": str(self.proj_app), "brief_text": "Lane 1", "write_scope": ["a.py"], "auto_scale": True, "no_reserve": True,
+            })
+            s2 = daemon.handle_rpc("submit_task", {
+                "dir": str(self.proj_app), "brief_text": "Lane 2", "write_scope": ["b.py"], "auto_scale": True, "no_reserve": True,
+            })
+            self.assertEqual(s1.get("status"), "running", s1)
+            self.assertEqual(s2.get("status"), "running", s2)
+            self.assertTrue(s2.get("auto_prepared_slot"), s2)
+            self.assertNotEqual(s1.get("conv_id"), s2.get("conv_id"))
+            for tid in (s1["task_id"], s2["task_id"]):
+                daemon.handle_rpc("cancel_task", {"task_id": tid})
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_host_verify_cmd_and_auto_repair_loop_passes_after_repair(self):
+        """verify_cmd 首次失败后自动同会话修复，复验通过后返回 lane_status='repaired'。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        flag_py = self.proj_app / "flag.py"
+        flag_py.write_text("ok = False\n", encoding="utf-8")
+        cid = "sidebar.conversation.c_rep_01"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_REPAIR_TARGET_FILE", "GEMINI_DOCK_POLL_FILE_SEC")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_REPAIR_TARGET_FILE"] = str(flag_py)
+        os.environ["GEMINI_DOCK_POLL_FILE_SEC"] = "0.1"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            sub = daemon.handle_rpc("submit_task", {
+                "dir": str(self.proj_app),
+                "brief_text": "Fix flag.py",
+                "verify_cmd": f"{sys.executable} -c 'import flag; assert flag.ok'",
+                "max_repair_turns": 2,
+                "no_reserve": True,
+            })
+            self.assertTrue(sub.get("ok"), sub)
+            w = daemon.handle_rpc("wait_task", {"task_id": sub["task_id"], "max_wait_sec": 10.0})
+            self.assertEqual(w.get("status"), "done", w)
+            self.assertTrue(w.get("verify_ok"), w)
+            self.assertEqual(w.get("repair_turns"), 1, w)
+            self.assertEqual(w.get("lane_status"), "repaired", w)
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_write_scope_violation_detected_and_triggers_repair(self):
+        """修改 write_scope 之外文件时自动检测越界并触发同会话修复。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        subprocess.run(["git", "-C", str(self.proj_app), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.proj_app), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.proj_app), "config", "user.name", "Tester"], check=True, capture_output=True)
+        (self.proj_app / "allowed.py").write_text("a = 1\n", encoding="utf-8")
+        (self.proj_app / "forbidden.py").write_text("b = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.proj_app), "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.proj_app), "commit", "-m", "init"], check=True, capture_output=True)
+
+        cid = "sidebar.conversation.c_viol_01"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HOLD_DISPATCH", "GEMINI_DOCK_POLL_FILE_SEC")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_HOLD_DISPATCH"] = "1"
+        os.environ["GEMINI_DOCK_POLL_FILE_SEC"] = "0.1"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            sub = daemon.handle_rpc("submit_task", {
+                "dir": str(self.proj_app),
+                "brief_text": "Only touch allowed.py",
+                "write_scope": ["allowed.py"],
+                "max_repair_turns": 0,
+                "no_reserve": True,
+            })
+            with daemon._tasks_lock:
+                rec = daemon._tasks[sub["task_id"]]
+            (self.proj_app / "forbidden.py").write_text("b = 999\n", encoding="utf-8")
+            rec.result_path.write_text("done\nDONE\n", encoding="utf-8")
+            w = daemon.handle_rpc("wait_task", {"task_id": sub["task_id"], "max_wait_sec": 8.0})
+            self.assertEqual(w.get("lane_status"), "scope_violation", w)
+            self.assertIn("forbidden.py", w.get("scope_violations") or [])
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_workspace_activity_liveness_prevents_premature_timeout_and_emits_progress(self):
+        """工作区文件与 ~/.gemini/tasks 活动可刷新保活并实时推送 editing_files 进度。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        subprocess.run(["git", "-C", str(self.proj_app), "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.proj_app), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.proj_app), "config", "user.name", "Tester"], check=True, capture_output=True)
+        (self.proj_app / "mod.py").write_text("v = 0\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.proj_app), "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(self.proj_app), "commit", "-m", "init"], check=True, capture_output=True)
+
+        cid = "sidebar.conversation.c_live_01"
+        gtasks = self.tmp / "gem_tasks"
+        (gtasks / "c_live_01" / "workspace").mkdir(parents=True)
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HOLD_DISPATCH", "GEMINI_DOCK_GEMINI_TASKS_DIR")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_HOLD_DISPATCH"] = "1"
+        os.environ["GEMINI_DOCK_GEMINI_TASKS_DIR"] = str(gtasks)
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            sub = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Live edit", "no_reserve": True})
+            with daemon._tasks_lock:
+                rec = daemon._tasks[sub["task_id"]]
+            rec.last_activity_ts = time.time() - 50.0
+            rec.no_progress_continues = 2
+            (self.proj_app / "mod.py").write_text("v = 123456\n", encoding="utf-8")
+            daemon._probe_task_workspace_activity(rec, time.time(), force=True)
+            self.assertEqual(rec.no_progress_continues, 0)
+            self.assertIn("mod.py", rec.live_changed_files)
+            evs, _ = rec.snapshot_events(0)
+            self.assertTrue(any(e.get("liveness") == "editing_files" for e in evs), evs)
+            daemon.handle_rpc("cancel_task", {"task_id": sub["task_id"]})
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_fleet_run_dag_waves_cow_isolation_and_atomic_landing(self):
+        """fleet_run 按波次并发执行 APFS CoW 隔离路，按 write_scope 原子回落并清理临时工作区。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        c1, c2 = "sidebar.conversation.c_fl_1", "sidebar.conversation.c_fl_2"
+        self._write_pool({
+            c1: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+            c2: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 2.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_COW_WRITE_MARKER", "GEMINI_DOCK_POLL_FILE_SEC")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_COW_WRITE_MARKER"] = "1"
+        os.environ["GEMINI_DOCK_POLL_FILE_SEC"] = "0.1"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            res = daemon.handle_rpc("fleet_run", {
+                "dir": str(self.proj_app),
+                "isolation": "cow",
+                "max_concurrency": 4,
+                "lanes": [
+                    {"id": "lane_a", "prompt": "Build A", "write_scope": ["mod_a.txt"]},
+                    {"id": "lane_b", "prompt": "Build B", "write_scope": ["mod_b.txt"]},
+                    {"id": "lane_review", "prompt": "Review all", "read_only": True, "depends_on": ["lane_a", "lane_b"]},
+                ],
+            })
+            self.assertTrue(res.get("ok"), res)
+            self.assertEqual(res.get("waves"), 2, res)
+            rep = daemon.handle_rpc("wait_fleet", {"fleet_id": res["fleet_id"], "max_wait_sec": 15.0})
+            self.assertTrue(rep.get("done"), rep)
+            self.assertTrue(rep.get("all_passed"), rep)
+            self.assertTrue((self.proj_app / "mod_a.txt").is_file())
+            self.assertTrue((self.proj_app / "mod_b.txt").is_file())
+            ws_dir = self.parent_dev / ".geminidock-workspaces" / res["fleet_id"]
+            self.assertFalse(ws_dir.exists())
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_acp_server_forwards_write_scope_verify_cmd_and_disjoint_parallel_lanes(self):
+        """acp_server.py 透传 writeScope/verifyCmd/maxRepairTurns 并回传 lane_status/repair_turns。"""
+        cid = "sidebar.conversation.c_acp_v3"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        env = self._env([self.parent_dev])
+        proc = subprocess.Popen(
+            [sys.executable, str(ACP_BIN)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=env,
+        )
+        try:
+            def send(obj):
+                proc.stdin.write(json.dumps(obj) + "\n")
+                proc.stdin.flush()
+
+            def recv_until(target_id):
+                while True:
+                    ln = proc.stdout.readline()
+                    self.assertTrue(ln, "ACP EOF")
+                    msg = json.loads(ln)
+                    if msg.get("id") == target_id:
+                        return msg
+
+            send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
+            r1 = recv_until(1)
+            self.assertEqual(r1["result"]["agentInfo"]["version"], "3.0.0")
+            send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+            send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(self.proj_app)}})
+            sid = recv_until(2)["result"]["sessionId"]
+            send({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": sid,
+                    "prompt": [{"type": "text", "text": "Implement module"}],
+                    "_meta": {
+                        "writeScope": ["src/"],
+                        "verifyCmd": f"{sys.executable} -c 'print(123)'",
+                        "maxRepairTurns": 1,
+                    },
+                },
+            })
+            r3 = recv_until(3)
+            meta = r3["result"]["_meta"]
+            self.assertEqual(meta["lane_status"], "passed", meta)
+            self.assertEqual(meta["repair_turns"], 0, meta)
+            self.assertTrue(meta["verify_ok"], meta)
+            send({"jsonrpc": "2.0", "id": 4, "method": "session/close", "params": {"sessionId": sid}})
+            recv_until(4)
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+
+    def test_issue4_empty_result_quiet_window_blocks_continue_and_exit_16(self):
+        """Issue #4: result.md 尚未生成或正文为空时，600s 静默窗口内不发 continue-conv 也不判 exit 16；有正文后恢复 30s 续跑。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid = "sidebar.conversation.c_issue4_01"
+        self._write_pool({
+            cid: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "FAKE_HOLD_DISPATCH", "GEMINI_DOCK_IDLE_CONTINUE_SEC", "GEMINI_DOCK_EMPTY_RESULT_QUIET_SEC")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        os.environ["FAKE_HOLD_DISPATCH"] = "1"
+        os.environ["GEMINI_DOCK_IDLE_CONTINUE_SEC"] = "0.1"
+        os.environ["GEMINI_DOCK_EMPTY_RESULT_QUIET_SEC"] = "600"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            sub = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Deep thinking", "no_reserve": True})
+            self.assertTrue(sub.get("ok"), sub)
+            rec = daemon._tasks[sub["task_id"]]
+            if rec.result_path.exists():
+                rec.result_path.unlink()
+            base_t = time.time() + 1.0
+            rec.last_activity_ts = base_t - 50.0
+            rec.last_result_growth_ts = base_t - 50.0
+            daemon._process_poll_result(rec, {"conv_found": True, "in_progress": False, "needs_attention": False}, base_t, 0.1, 300.0)
+            self.assertEqual(rec.status, "running")
+            self.assertEqual(rec.no_progress_continues, 0)
+            self.assertEqual(rec.continue_count, 0)
+
+            rec.result_path.write_text("   \n\n", encoding="utf-8")
+            daemon._process_poll_result(rec, {"conv_found": True, "in_progress": False, "needs_attention": False}, base_t + 1.0, 0.1, 300.0)
+            self.assertEqual(rec.continue_count, 0)
+
+            rec.result_path.write_text("已完成第 1 步分析\n", encoding="utf-8")
+            os.utime(rec.result_path, (base_t - 50.0, base_t - 50.0))
+            os.utime(rec.brief_path, (base_t - 50.0, base_t - 50.0))
+            rec.last_activity_ts = base_t - 50.0
+            rec.last_result_growth_ts = base_t - 50.0
+            daemon._process_poll_result(rec, {"conv_found": True, "in_progress": False, "needs_attention": False}, base_t + 2.0, 0.1, 300.0)
+            self.assertEqual(rec.continue_count, 1)
+            daemon.handle_rpc("cancel_task", {"task_id": sub["task_id"]})
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_issue5_stale_slots_hard_excluded_and_auto_prepare_creates_fresh_slot(self):
+        """Issue #5: 超过 max_turns/backup_mb 的旧槽彻底剔除出 preferred，auto_prepare=False 时拒绝叠加，auto_prepare=True 时自动建新槽。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+        cid_stale = "sidebar.conversation.c_issue5_stale"
+        self._write_pool({
+            cid_stale: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 21, "last_used_ts": 1.0},
+        })
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev)])
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            with daemon._locked_pool() as p_snap:
+                _m, pref, excl = daemon._select_candidates(p_snap, str(self.proj_app), str(self.parent_dev), [str(self.parent_dev)])
+            self.assertEqual(pref, [])
+            self.assertIn(cid_stale, excl)
+
+            fail_sub = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "No stale reuse", "auto_prepare": False})
+            self.assertFalse(fail_sub.get("ok"), fail_sub)
+            self.assertIn("老化槽位", fail_sub.get("error") or "")
+
+            ok_sub = daemon.handle_rpc("submit_task", {"dir": str(self.proj_app), "brief_text": "Auto build fresh slot", "auto_prepare": True, "no_reserve": True})
+            self.assertTrue(ok_sub.get("ok"), ok_sub)
+            self.assertTrue(ok_sub.get("auto_prepared_slot"), ok_sub)
+            self.assertNotEqual(ok_sub.get("conv_id"), cid_stale)
+            daemon.handle_rpc("wait_task", {"task_id": ok_sub["task_id"], "max_wait_sec": 5.0})
         finally:
             if daemon is not None:
                 daemon._stop_event.set()

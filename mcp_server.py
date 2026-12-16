@@ -55,7 +55,7 @@ def _subprocess_env() -> dict[str, str]:
     return env
 
 
-SERVER_INFO = {"name": "gemini-app", "version": "2.4.0"}
+SERVER_INFO = {"name": "gemini-app", "version": "3.0.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 TOOLS = [
@@ -66,7 +66,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
-                "brief_text": {"type": "string", "description": "任务书正文内容（首行含 [重]/[方案] 且未传 model 时自动切最强模型）"},
+                "brief_text": {"type": "string", "description": "任务书正文内容（传入 lanes 时可留空）"},
                 "conv_id": {"type": "string", "description": "可选：已有会话 ID（支持 c_xxx 短格式或 sidebar.conversation.c_xxx 全格式，传入则在同一对话追问）", "default": ""},
                 "timeout": {"type": "number", "description": "任务总超时时间（分钟），默认 15", "default": 15},
                 "timeout_min": {"type": "number", "description": "timeout 的分钟别名"},
@@ -83,9 +83,35 @@ TOOLS = [
                 "auto_context": {"type": "boolean", "description": "自动注入轻量 Git 分支/状态上下文与画像质量协议，默认 true", "default": True},
                 "quality_gate": {"type": "boolean", "description": "启用严格五段式与验收证据自检（最多自动追问 2 轮），默认 false", "default": False},
                 "auto_prepare": {"type": "boolean", "description": "无可用复用槽位时自动在最宽已授权父目录建槽并立即派发（默认 true）"},
+                "auto_scale": {"type": "boolean", "description": "并发槽位全忙时自动弹性扩槽（最高 6 并发），实现真并发零排队（默认 true）"},
+                "write_scope": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选：允许修改的文件或目录范围列表；同仓库多个任务只要 write_scope 互不重叠即可真并发，且交付时自动审计越界修改",
+                },
+                "verify_cmd": {"type": "string", "description": "可选：宿主机验收命令（如 npm test / pytest），自动注入完整 Node/nvm/Go/Homebrew PATH；失败自动同会话修复"},
+                "max_repair_turns": {"type": "integer", "description": "verify_cmd 失败或越界修改时最大自动修复轮数（默认 2）", "default": 2},
+                "lanes": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "prompt": {"type": "string"},
+                            "write_scope": {"type": "array", "items": {"type": "string"}},
+                            "verify_cmd": {"type": "string"},
+                            "depends_on": {"type": "array", "items": {"type": "string"}},
+                            "read_only": {"type": "boolean"},
+                            "model": {"type": "string"},
+                        },
+                    },
+                    "description": "可选：多路 DAG 并行编排（Clavue-ACP 同款 Fleet 模式），传入后返回 fleet_id 作为 task_id，按波次高并发执行并支持 CoW 隔离",
+                },
+                "isolation": {"type": "string", "enum": ["shared", "cow"], "description": "lanes 编排隔离模式：shared（共享工作区，要求写范围不重叠）或 cow（APFS Copy-on-Write 隔离克隆后原子回落）", "default": "shared"},
+                "max_concurrency": {"type": "integer", "description": "lanes 编排最大并发数（默认 6）", "default": 6},
                 "title": {"type": "string", "description": "可选任务标题", "default": ""},
             },
-            "required": ["dir", "brief_text"],
+            "required": ["dir"],
         },
     },
     {
@@ -212,6 +238,9 @@ TOOLS = [
                 "auto_context": {"type": "boolean", "description": "自动注入轻量 Git 上下文与画像质量协议，默认 true", "default": True},
                 "quality_gate": {"type": "boolean", "description": "启用严格五段式与验收证据自检，默认 false", "default": False},
                 "auto_prepare": {"type": "boolean", "description": "无可用复用槽位时自动建槽并派发（默认 true）"},
+                "write_scope": {"type": "array", "items": {"type": "string"}, "description": "可选：允许修改的文件或目录范围列表"},
+                "verify_cmd": {"type": "string", "description": "可选：宿主机验收命令（失败自动同会话修复）"},
+                "max_repair_turns": {"type": "integer", "description": "最大自动修复轮数（默认 2）", "default": 2},
             },
             "required": ["dir", "brief_text"],
         },
@@ -339,6 +368,9 @@ def _run_daemon_dispatch(
     auto_context: bool = True,
     quality_gate: bool = False,
     auto_prepare: bool | None = None,
+    write_scope: list[str] | None = None,
+    verify_cmd: str = "",
+    max_repair_turns: int = 2,
 ) -> dict[str, Any]:
     if not _use_daemon():
         return _run_dispatch_cli(project_dir, brief_text, timeout, conv_id=conv_id)
@@ -358,6 +390,9 @@ def _run_daemon_dispatch(
         "task_type": task_type,
         "auto_context": auto_context,
         "quality_gate": quality_gate,
+        "write_scope": list(write_scope or []),
+        "verify_cmd": verify_cmd,
+        "max_repair_turns": max_repair_turns,
     }
     if auto_prepare is not None:
         sub_payload["auto_prepare"] = auto_prepare
@@ -546,32 +581,55 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
         try:
             client = DaemonClient(STATE_DIR)
             if name == "submit":
-                wait_slot = max(0.0, min(45.0, float(args.get("wait_for_slot_sec", 15))))
-                mode_val = str(args.get("mode", "default"))
-                no_res_val = bool(args["no_reserve"]) if "no_reserve" in args else (mode_val == "plan")
-                sub_rpc_payload: dict[str, Any] = {
-                    "dir": args["dir"],
-                    "brief_text": args["brief_text"],
-                    "conv_id": str(args.get("conv_id") or ""),
-                    "timeout": float(args.get("timeout_min") if args.get("timeout_min") is not None else args.get("timeout", 15)),
-                    "mode": mode_val,
-                    "clean_repo": bool(args.get("clean_repo", True)),
-                    "no_reserve": no_res_val,
-                    "model": str(args.get("model") or ""),
-                    "wait_for_slot_sec": wait_slot,
-                    "allow_folder_menu": bool(args.get("allow_folder_menu", False)),
-                    "queue_if_busy": bool(args.get("queue_if_busy", True)),
-                    "priority": int(args.get("priority", 5)),
-                    "serialize_repo_writes": bool(args.get("serialize_repo_writes", True)),
-                    "task_type": str(args.get("task_type") or "auto"),
-                    "auto_context": bool(args.get("auto_context", True)),
-                    "quality_gate": bool(args.get("quality_gate", False)),
-                    "title": str(args.get("title") or ""),
-                }
-                if "auto_prepare" in args and args["auto_prepare"] is not None:
-                    sub_rpc_payload["auto_prepare"] = bool(args["auto_prepare"])
-                res_obj = client.call("submit_task", sub_rpc_payload, timeout_sec=55.0)
-                res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
+                if isinstance(args.get("lanes"), list) and args.get("lanes"):
+                    fleet_payload: dict[str, Any] = {
+                        "dir": args["dir"],
+                        "lanes": list(args["lanes"]),
+                        "isolation": str(args.get("isolation") or "shared"),
+                        "max_concurrency": int(args.get("max_concurrency") or 6),
+                        "model": str(args.get("model") or ""),
+                        "timeout_min": float(args.get("timeout_min") if args.get("timeout_min") is not None else args.get("timeout", 15)),
+                        "max_repair_turns": int(args.get("max_repair_turns") if args.get("max_repair_turns") is not None else 2),
+                    }
+                    res_obj = client.call("fleet_run", fleet_payload, timeout_sec=55.0)
+                    res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
+                else:
+                    brief_val = str(args.get("brief_text") or "")
+                    if not brief_val.strip():
+                        res = _json_result({"ok": False, "code": 2, "error": "brief_text or lanes is required"}, is_error=True)
+                    else:
+                        wait_slot = max(0.0, min(45.0, float(args.get("wait_for_slot_sec", 15))))
+                        mode_val = str(args.get("mode", "default"))
+                        wscope_arg = list(args.get("write_scope") or []) if isinstance(args.get("write_scope"), list) else []
+                        no_res_val = bool(args["no_reserve"]) if "no_reserve" in args else (mode_val == "plan" or bool(wscope_arg))
+                        sub_rpc_payload: dict[str, Any] = {
+                            "dir": args["dir"],
+                            "brief_text": brief_val,
+                            "conv_id": str(args.get("conv_id") or ""),
+                            "timeout": float(args.get("timeout_min") if args.get("timeout_min") is not None else args.get("timeout", 15)),
+                            "mode": mode_val,
+                            "clean_repo": bool(args.get("clean_repo", True)),
+                            "no_reserve": no_res_val,
+                            "model": str(args.get("model") or ""),
+                            "wait_for_slot_sec": wait_slot,
+                            "allow_folder_menu": bool(args.get("allow_folder_menu", False)),
+                            "queue_if_busy": bool(args.get("queue_if_busy", True)),
+                            "priority": int(args.get("priority", 5)),
+                            "serialize_repo_writes": bool(args.get("serialize_repo_writes", True)),
+                            "task_type": str(args.get("task_type") or "auto"),
+                            "auto_context": bool(args.get("auto_context", True)),
+                            "quality_gate": bool(args.get("quality_gate", False)),
+                            "write_scope": wscope_arg,
+                            "verify_cmd": str(args.get("verify_cmd") or ""),
+                            "max_repair_turns": int(args.get("max_repair_turns") if args.get("max_repair_turns") is not None else 2),
+                            "title": str(args.get("title") or ""),
+                        }
+                        if "auto_prepare" in args and args["auto_prepare"] is not None:
+                            sub_rpc_payload["auto_prepare"] = bool(args["auto_prepare"])
+                        if "auto_scale" in args and args["auto_scale"] is not None:
+                            sub_rpc_payload["auto_scale"] = bool(args["auto_scale"])
+                        res_obj = client.call("submit_task", sub_rpc_payload, timeout_sec=55.0)
+                        res = _json_result(res_obj, is_error=not bool(res_obj.get("ok")))
             elif name == "wait":
                 max_w = float(args.get("max_wait_sec", 45))
                 if args.get("task_ids"):
@@ -690,6 +748,9 @@ def _handle_request_inner(req: dict[str, Any]) -> None:
                     auto_context=bool(args.get("auto_context", True)),
                     quality_gate=bool(args.get("quality_gate", False)),
                     auto_prepare=(bool(args["auto_prepare"]) if "auto_prepare" in args and args["auto_prepare"] is not None else None),
+                    write_scope=(list(args.get("write_scope") or []) if isinstance(args.get("write_scope"), list) else None),
+                    verify_cmd=str(args.get("verify_cmd") or ""),
+                    max_repair_turns=int(args.get("max_repair_turns") if args.get("max_repair_turns") is not None else 2),
                 )
             elif name == "followup":
                 t_val = float(args.get("timeout_min") if args.get("timeout_min") is not None else args.get("timeout", 15))

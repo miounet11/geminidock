@@ -51,7 +51,7 @@ BIN_DIR="$HOME/.local/bin"
 BIN_LINK="$BIN_DIR/gemini-app-run"
 DOCK_LINK="$BIN_DIR/geminidock"
 
-echo "=== GeminiDock v2.4.0 安装/升级 ==="
+echo "=== GeminiDock v3.0.0 安装/升级 ==="
 
 # 1. 系统与架构检查（macOS 15+ & Apple Silicon arm64，对齐官方 Gemini.app 最低要求）
 OS_NAME="$(uname -s)"
@@ -108,6 +108,7 @@ FILES_TO_COPY=(
   "ax_helper.swift"
   "run_status.py"
   "geminidockd.py"
+  "fleet_engine.py"
   "acp_server.py"
   "mcp_server.py"
   "setup-mcp.sh"

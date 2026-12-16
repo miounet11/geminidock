@@ -33,6 +33,17 @@ from pathlib import Path
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from fleet_engine import (  # noqa: E402
+    FleetOrchestrator,
+    audit_write_scope,
+    normalize_write_scope,
+    run_host_verify,
+    write_scopes_conflict,
+)
+
 DEFAULT_HELPER_BIN = SCRIPT_DIR / "gemini-ax-helper"
 
 PRIORITY_URGENT = 0
@@ -45,6 +56,7 @@ DEFAULT_RESERVE_SEC = 60.0
 DEFAULT_POLL_FILE_SEC = 0.3
 DEFAULT_POLL_TICK_SEC = 4.0
 DEFAULT_IDLE_CONTINUE_SEC = 30.0
+DEFAULT_EMPTY_RESULT_QUIET_SEC = 600.0
 DEFAULT_NEEDS_ATTENTION_SEC = 300.0
 DEFAULT_HELPER_TIMEOUT_SEC = 150.0
 DEFAULT_DISPATCH_TIMEOUT_SEC = 480.0
@@ -61,7 +73,7 @@ DEFAULT_MAX_SLOT_TURNS = 8
 DEFAULT_MAX_SLOT_BACKUP_MB = 200.0
 DEFAULT_BACKUP_STALL_SEC = 15.0
 DEFAULT_TASK_MEM_TTL_SEC = 1800.0
-DEFAULT_MAX_IDLE_CONVS_PER_MOUNT = 3
+DEFAULT_MAX_IDLE_CONVS_PER_MOUNT = 6
 HELPER_METRICS_MAX_LINES = 200
 HELPER_METRICS_KEEP_LINES = 100
 LOCK_HOLD_MAX_LINES = 1000
@@ -84,7 +96,9 @@ MODEL_TIER_FAST_MARKERS = ("[快]", "[轻]", "[fast]", "[quick]")
 DEFAULT_MODEL_COOLDOWN_SEC = 900.0
 DEFAULT_IDLE_ROTATE_INTERVAL_SEC = 600.0
 DEFAULT_IDLE_GC_INTERVAL_SEC = 21600.0
-DEFAULT_TARGET_WARM_SLOTS = 2
+DEFAULT_TARGET_WARM_SLOTS = 4
+DEFAULT_MAX_CONCURRENT_SLOTS = 6
+DEFAULT_MAX_REPAIR_TURNS = 2
 
 
 def _read_daemon_version() -> str:
@@ -96,7 +110,7 @@ def _read_daemon_version() -> str:
                 return v
     except OSError:
         pass
-    return "2.4.0"
+    return "3.0.0"
 
 
 DAEMON_VERSION = _read_daemon_version()
@@ -739,6 +753,19 @@ class TaskRecord:
         self.slot_turns = 0
         self.followup_recommended = True
         self.model_routed_from = ""
+        self.write_scope: list[str] = []
+        self.verify_cmd = ""
+        self.max_repair_turns = DEFAULT_MAX_REPAIR_TURNS
+        self.repair_turns = 0
+        self.verify_ok: bool | None = None
+        self.verify_exit_code: int | None = None
+        self.verify_output_tail = ""
+        self.scope_violations: list[str] = []
+        self.lane_status = ""
+        self.auto_scale: bool | None = None
+        self.live_changed_files: list[str] = []
+        self.last_workspace_probe_ts = 0.0
+        self.last_gemini_task_mtime = 0.0
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -843,6 +870,15 @@ class TaskRecord:
             "slot_turns": self.slot_turns,
             "followup_recommended": self.followup_recommended,
             "model_routed_from": self.model_routed_from,
+            "write_scope": list(self.write_scope),
+            "verify_cmd": self.verify_cmd,
+            "repair_turns": self.repair_turns,
+            "verify_ok": self.verify_ok,
+            "verify_exit_code": self.verify_exit_code,
+            "verify_output_tail": self.verify_output_tail,
+            "scope_violations": list(self.scope_violations),
+            "lane_status": self.lane_status,
+            "live_changed_files": list(self.live_changed_files),
             "exit_code": self.exit_code,
             "error": self.error,
         }
@@ -957,10 +993,13 @@ def _compose_enhanced_brief(
     extra_constraints: str = "",
     auto_context: bool = True,
     is_followup: bool = False,
+    write_scope: list[str] | None = None,
 ) -> str:
     header_lines: list[str] = []
     if mode == "plan":
         header_lines.append("【只读规划/审查模式】严禁修改、新建或删除任何项目源码/配置文件，仅允许读取分析并把结论写入本次 result.md。")
+    if write_scope and mode != "plan":
+        header_lines.append("【写入边界 write_scope】严禁修改以下路径之外的任何文件：" + ", ".join(write_scope))
     if extra_constraints:
         header_lines.append(extra_constraints)
     if auto_context and not is_followup:
@@ -1152,6 +1191,7 @@ class GeminiDockDaemon:
         self._last_idle_rotate_ts: float = 0.0
         self._last_idle_gc_ts: float = 0.0
         self.machine_id = resolve_machine_id(self.state_dir)
+        self.fleet = FleetOrchestrator(self)
 
     @contextlib.contextmanager
     def _locked_pool(self):
@@ -1206,7 +1246,7 @@ class GeminiDockDaemon:
             1.0,
             float(os.environ.get("GEMINI_DOCK_FAILED_SLOT_COOLDOWN_SEC", FAILED_SLOT_COOLDOWN_SEC)),
         )
-        for entry in pool.get("conversations", {}).values():
+        for cid, entry in pool.get("conversations", {}).items():
             if not isinstance(entry, dict):
                 continue
             if entry.get("status") == "busy":
@@ -1238,6 +1278,11 @@ class GeminiDockDaemon:
                     entry["last_done"] = True
                     entry["last_outcome"] = "done"
                     changed = True
+            is_stale, stale_reason, _mb = self._slot_stale_info(cid, entry)
+            if bool(entry.get("stale", False)) != bool(is_stale) or (is_stale and entry.get("stale_reason") != stale_reason):
+                entry["stale"] = bool(is_stale)
+                entry["stale_reason"] = stale_reason if is_stale else ""
+                changed = True
         return changed
 
     def _slot_backup_size_mb(self, conv_id: str) -> float:
@@ -1338,6 +1383,7 @@ class GeminiDockDaemon:
 
         def scan_mount(mdir: str, allow_reserved: bool, allow_cooldown: bool = False, fresh_only: bool = False) -> tuple[list[str], list[str]]:
             mcanon = os.path.realpath(mdir)
+            exclude_stale = os.environ.get("GEMINI_DOCK_EXCLUDE_STALE_SLOTS", "1").strip() != "0"
             fresh_pref: list[tuple[int, float, str]] = []
             stale_pref: list[tuple[int, float, str]] = []
             res_idle: list[tuple[int, float, int, str]] = []
@@ -1360,6 +1406,9 @@ class GeminiDockDaemon:
                 last_outcome = str(entry.get("last_outcome") or "")
                 last_used = float(entry.get("last_used_ts") or 0.0)
                 is_stale, _sr, _mb = self._slot_stale_info(cid, entry)
+                if is_stale and exclude_stale:
+                    excl.append(cid)
+                    continue
                 stale_rank = 1 if is_stale else 0
                 if last_done is False or (last_outcome and last_outcome != "done"):
                     if (
@@ -1549,15 +1598,22 @@ class GeminiDockDaemon:
             })
         return out
 
-    def _has_running_write_on_repo(self, project_dir: Path, exclude_task_id: str = "") -> bool:
+    def _has_running_write_on_repo(
+        self,
+        project_dir: Path,
+        exclude_task_id: str = "",
+        write_scope: list[str] | None = None,
+    ) -> bool:
         target = os.path.realpath(str(project_dir))
+        req_scope = write_scope or []
         with self._tasks_lock:
             for t in self._tasks.values():
                 if t.task_id == exclude_task_id:
                     continue
                 if t.status == "running" and not t.cancelled and t.mode != "plan":
                     if os.path.realpath(str(t.project_dir)) == target:
-                        return True
+                        if write_scopes_conflict(t.write_scope, req_scope):
+                            return True
         return False
 
     def _create_task_dir(self, project_dir: Path, mount_dir: str, clean_repo: bool, task_root: str = "") -> tuple[str, Path]:
@@ -1692,6 +1748,74 @@ class GeminiDockDaemon:
         if os.environ.get("FAKE_HELPER_LOG"):
             return False
         return True
+
+    def _should_elastic_scale_up(self, rec: TaskRecord) -> bool:
+        if rec.requested_conv_id or rec.auto_prepare_attempted:
+            return False
+        if rec.auto_scale is not None:
+            return bool(rec.auto_scale)
+        raw_env = os.environ.get("GEMINI_DOCK_ELASTIC_SCALE", "").strip()
+        if raw_env:
+            return raw_env == "1"
+        if os.environ.get("FAKE_HELPER_LOG"):
+            return False
+        return True
+
+    def _probe_task_workspace_activity(self, rec: TaskRecord, now: float, force: bool = False) -> None:
+        if not force and (now - rec.last_workspace_probe_ts) < 3.0:
+            return
+        rec.last_workspace_probe_ts = now
+        alive_path = rec.task_dir / ".alive"
+
+        if rec.conv_id:
+            short_cid = rec.conv_id.rsplit(".", 1)[-1]
+            tasks_root = Path(os.environ.get("GEMINI_DOCK_GEMINI_TASKS_DIR", str(Path.home() / ".gemini" / "tasks"))).expanduser()
+            conv_tdir = tasks_root / short_cid
+            if conv_tdir.is_dir():
+                max_m = 0.0
+                for sub in (conv_tdir, conv_tdir / "backup", conv_tdir / "workspace"):
+                    try:
+                        if sub.is_dir():
+                            max_m = max(max_m, sub.stat().st_mtime)
+                    except OSError:
+                        pass
+                if max_m > rec.last_gemini_task_mtime:
+                    prev_m = rec.last_gemini_task_mtime
+                    rec.last_gemini_task_mtime = max_m
+                    if prev_m > 0.0 or max_m >= rec.started_ts - 1.0:
+                        rec.last_activity_ts = max(rec.last_activity_ts, now)
+                        rec.no_progress_continues = 0
+                        try:
+                            alive_path.write_text(f"{now:.3f}\n", encoding="utf-8")
+                        except OSError:
+                            pass
+
+        if rec.mode != "plan" and rec.pre_git_status is not None:
+            changed, _ = _git_delivery_diff(rec.project_dir, rec.pre_git_status)
+            should_touch = False
+            with rec._cond:
+                if changed != rec.live_changed_files:
+                    newly = [f for f in changed if f not in rec.live_changed_files]
+                    rec.live_changed_files = changed
+                    rec.last_activity_ts = max(rec.last_activity_ts, now)
+                    rec.no_progress_continues = 0
+                    preview = ", ".join((newly or changed)[:3])
+                    rec._events.append({
+                        "ts": time.time(),
+                        "task_id": rec.task_id,
+                        "conv_id": rec.conv_id,
+                        "event": "progress",
+                        "liveness": "editing_files",
+                        "message": f"editing: {preview} ({len(changed)} files)",
+                        "changed_files": list(changed),
+                    })
+                    rec._cond.notify_all()
+                    should_touch = True
+            if should_touch:
+                try:
+                    alive_path.write_text(f"{now:.3f}\n", encoding="utf-8")
+                except OSError:
+                    pass
 
     def _prepare_single_slot(self, target_dir: str, min_idle_cap: int = 1) -> tuple[bool, dict[str, Any]]:
         p_args = ["prepare-pool-slot", "--dir", target_dir]
@@ -1969,6 +2093,9 @@ class GeminiDockDaemon:
                     entry["reserved_until"] = 0.0
                 elif last_done:
                     entry["reserved_until"] = (now + reserve_sec) if reserve_sec > 0 else 0.0
+                is_stale, stale_reason, _mb = self._slot_stale_info(conv_id, entry)
+                entry["stale"] = bool(is_stale)
+                entry["stale_reason"] = stale_reason if is_stale else ""
                 self._prune_idle_pool_entries_unlocked(pool)
                 self._save_pool_unlocked(pool)
         self._bump_pool_version()
@@ -2092,6 +2219,14 @@ class GeminiDockDaemon:
                 "diff_stat": rec.diff_stat,
                 "slot_turns": rec.slot_turns,
                 "followup_recommended": rec.followup_recommended,
+                "write_scope": list(rec.write_scope),
+                "repair_turns": rec.repair_turns,
+                "verify_ok": rec.verify_ok,
+                "verify_exit_code": rec.verify_exit_code,
+                "verify_output_tail": rec.verify_output_tail,
+                "scope_violations": list(rec.scope_violations),
+                "lane_status": rec.lane_status,
+                "live_changed_files": list(rec.live_changed_files),
                 "exit_code": rec.exit_code,
                 "error": rec.error,
             }
@@ -2382,6 +2517,19 @@ class GeminiDockDaemon:
         if method == "submit_task":
             return self._submit_task(params)
 
+        if method == "fleet_run":
+            return self.fleet.start_fleet(params)
+
+        if method == "fleet_status":
+            return self.fleet.fleet_status(str(params.get("fleet_id") or params.get("task_id") or ""))
+
+        if method == "wait_fleet":
+            fid = str(params.get("fleet_id") or params.get("task_id") or "")
+            return self.fleet.wait_fleet(fid, float(params.get("max_wait_sec") or 45.0))
+
+        if method == "cancel_fleet":
+            return self.fleet.cancel_fleet(str(params.get("fleet_id") or params.get("task_id") or ""))
+
         if method == "wait_any":
             return self._handle_wait_any(params)
 
@@ -2395,6 +2543,8 @@ class GeminiDockDaemon:
             if isinstance(params.get("task_ids"), list) and params.get("task_ids"):
                 return self._handle_wait_any(params)
             task_id = str(params.get("task_id") or "")
+            if task_id.startswith("fleet_"):
+                return self.fleet.wait_fleet(task_id, float(params.get("max_wait_sec") or 45.0))
             max_wait = max(0.05, min(300.0, float(params.get("max_wait_sec") or 45.0)))
             from_offset = max(0, int(params.get("from_offset") or 0))
             raw_mode = str(params.get("wait_mode") or "").strip().lower()
@@ -2461,6 +2611,14 @@ class GeminiDockDaemon:
                     "diff_stat": rec.diff_stat,
                     "slot_turns": rec.slot_turns,
                     "followup_recommended": rec.followup_recommended,
+                    "write_scope": list(rec.write_scope),
+                    "repair_turns": rec.repair_turns,
+                    "verify_ok": rec.verify_ok,
+                    "verify_exit_code": rec.verify_exit_code,
+                    "verify_output_tail": rec.verify_output_tail,
+                    "scope_violations": list(rec.scope_violations),
+                    "lane_status": rec.lane_status,
+                    "live_changed_files": list(rec.live_changed_files),
                     "exit_code": rec.exit_code,
                     "error": rec.error,
                 }
@@ -2503,6 +2661,8 @@ class GeminiDockDaemon:
 
         if method == "cancel_task":
             task_id = str(params.get("task_id") or "")
+            if task_id.startswith("fleet_"):
+                return self.fleet.cancel_fleet(task_id)
             with self._tasks_lock:
                 rec = self._tasks.get(task_id)
             if rec is None:
@@ -2528,6 +2688,8 @@ class GeminiDockDaemon:
 
         if method == "task_status":
             task_id = str(params.get("task_id") or "")
+            if task_id.startswith("fleet_"):
+                return self.fleet.fleet_status(task_id)
             with self._tasks_lock:
                 rec = self._tasks.get(task_id)
             if rec is not None:
@@ -2579,7 +2741,7 @@ class GeminiDockDaemon:
     def _try_dispatch_record(self, rec: TaskRecord, lock_timeout_sec: float = 10.0) -> tuple[bool, bool, int, dict[str, Any]]:
         if rec.cancelled:
             return False, False, 130, {"error": "cancelled"}
-        if rec.serialize_repo_writes and rec.mode != "plan" and self._has_running_write_on_repo(rec.project_dir, exclude_task_id=rec.task_id):
+        if rec.serialize_repo_writes and rec.mode != "plan" and self._has_running_write_on_repo(rec.project_dir, exclude_task_id=rec.task_id, write_scope=rec.write_scope):
             return False, True, 13, {"error": "同仓库已有写任务正在运行，排队等待串行执行", "pool_all_busy": True, "queue_reason": "same_repo_write_busy"}
         acquired = self._dispatch_lock.acquire(timeout=lock_timeout_sec)
         if not acquired:
@@ -2587,12 +2749,15 @@ class GeminiDockDaemon:
         try:
             if rec.cancelled:
                 return False, False, 130, {"error": "cancelled"}
-            if rec.serialize_repo_writes and rec.mode != "plan" and self._has_running_write_on_repo(rec.project_dir, exclude_task_id=rec.task_id):
+            if rec.serialize_repo_writes and rec.mode != "plan" and self._has_running_write_on_repo(rec.project_dir, exclude_task_id=rec.task_id, write_scope=rec.write_scope):
                 return False, True, 13, {"error": "同仓库已有写任务正在运行，排队等待串行执行", "pool_all_busy": True, "queue_reason": "same_repo_write_busy"}
 
             effective_mount = rec.base_effective_mount
             preferred_convs: list[str] = []
             excluded_convs: list[str] = []
+            need_elastic_scale = False
+            scale_max_conc = 0
+            stale_only_for_mount = False
             with self._locked_pool() as pool:
                 if self._reap_dead_leases_unlocked(pool):
                     self._save_pool_unlocked(pool)
@@ -2613,7 +2778,9 @@ class GeminiDockDaemon:
                     if not preferred_convs and not rec.allow_folder_menu:
                         now_chk = time.time()
                         has_busy_or_reserved_for_mount = False
-                        for e in pool.get("conversations", {}).values():
+                        has_stale_for_mount = False
+                        non_stale_mount_cnt = 0
+                        for cid_e, e in pool.get("conversations", {}).items():
                             if not isinstance(e, dict):
                                 continue
                             e_mid = sanitize_machine_id(str(e.get("machine_id") or ""))
@@ -2622,6 +2789,11 @@ class GeminiDockDaemon:
                             em = os.path.realpath(e.get("mount_dir", "")) if e.get("mount_dir") else ""
                             if em != effective_mount and not (e.get("mount_dir") and _is_path_under(str(rec.project_dir), str(e.get("mount_dir")))):
                                 continue
+                            e_stale, _sr, _mb = self._slot_stale_info(cid_e, e)
+                            if e_stale:
+                                has_stale_for_mount = True
+                                continue
+                            non_stale_mount_cnt += 1
                             is_busy = e.get("status") == "busy" and _pid_alive(int(e.get("busy_pid") or 0))
                             try:
                                 is_reserved = float(e.get("reserved_until") or 0.0) > now_chk
@@ -2629,9 +2801,47 @@ class GeminiDockDaemon:
                                 is_reserved = False
                             if is_busy or is_reserved:
                                 has_busy_or_reserved_for_mount = True
-                                break
                         if has_busy_or_reserved_for_mount:
-                            return False, True, 13, {"error": "当前挂载槽位全部忙碌，已进入队列等待", "pool_all_busy": True, "queue_reason": "pool_busy"}
+                            max_conc = max(1, int(os.environ.get("GEMINI_DOCK_MAX_CONCURRENT_SLOTS", DEFAULT_MAX_CONCURRENT_SLOTS)))
+                            if self._should_elastic_scale_up(rec) and non_stale_mount_cnt < max_conc:
+                                need_elastic_scale = True
+                                scale_max_conc = max_conc
+                            else:
+                                return False, True, 13, {"error": "当前挂载槽位全部忙碌，已进入队列等待", "pool_all_busy": True, "queue_reason": "pool_busy"}
+                        elif has_stale_for_mount:
+                            stale_only_for_mount = True
+
+            if need_elastic_scale:
+                rec.auto_prepare_attempted = True
+                boot_mount = self._pick_widest_authorized_mount(rec.project_dir, rec.connected_folders, effective_mount)
+                p_ok, p_info = self._prepare_single_slot(boot_mount, min_idle_cap=scale_max_conc)
+                new_cid = str(p_info.get("conv_id") or "")
+                if p_ok and new_cid:
+                    effective_mount = str(p_info.get("mount_dir") or boot_mount)
+                    preferred_convs = [new_cid]
+                    rec.auto_prepared_slot = True
+                else:
+                    return False, True, 13, {"error": "当前挂载槽位全部忙碌，已进入队列等待", "pool_all_busy": True, "queue_reason": "pool_busy"}
+            elif stale_only_for_mount and not preferred_convs and not rec.allow_folder_menu:
+                boot_mount = self._pick_widest_authorized_mount(rec.project_dir, rec.connected_folders, effective_mount)
+                if self._should_auto_prepare_on_empty(rec):
+                    rec.auto_prepare_attempted = True
+                    p_ok, p_info = self._prepare_single_slot(boot_mount)
+                    new_cid = str(p_info.get("conv_id") or "")
+                    if p_ok and new_cid:
+                        effective_mount = str(p_info.get("mount_dir") or boot_mount)
+                        preferred_convs = [new_cid]
+                        rec.auto_prepared_slot = True
+                    else:
+                        return False, False, 13, {
+                            "error": f"当前挂载 {effective_mount} 下仅剩超过轮次/备份上限的老化槽位 (stale)，自动建新槽失败，请运行 `geminidock prepare-pool --dir {boot_mount} --count 2 --rotate-stale`。",
+                            "stale_only": True,
+                        }
+                else:
+                    return False, False, 13, {
+                        "error": f"当前挂载 {effective_mount} 下仅剩超过轮次/备份上限的老化槽位 (stale)，已拒绝继续叠加，请运行 `geminidock prepare-pool --dir {boot_mount} --count 2 --rotate-stale`。",
+                        "stale_only": True,
+                    }
 
             self._ensure_task_dir_under_mount(rec, effective_mount)
             t_disp_start = time.time()
@@ -2893,6 +3103,14 @@ class GeminiDockDaemon:
         auto_context = bool(params.get("auto_context", True)) and os.environ.get("GEMINI_DOCK_AUTO_CONTEXT", "1").strip() != "0"
         raw_auto_prepare = params.get("auto_prepare")
         auto_prepare: bool | None = None if raw_auto_prepare is None else bool(raw_auto_prepare)
+        raw_auto_scale = params.get("auto_scale")
+        auto_scale: bool | None = None if raw_auto_scale is None else bool(raw_auto_scale)
+        write_scope = normalize_write_scope(params.get("write_scope") if params.get("write_scope") is not None else params.get("writeScope"))
+        verify_cmd = str(params.get("verify_cmd") or params.get("verifyCmd") or "").strip()
+        try:
+            max_repair_turns = max(0, min(5, int(params.get("max_repair_turns") if params.get("max_repair_turns") is not None else DEFAULT_MAX_REPAIR_TURNS)))
+        except (ValueError, TypeError):
+            max_repair_turns = DEFAULT_MAX_REPAIR_TURNS
         delivery_check = bool(params.get("delivery_check", True)) and os.environ.get("GEMINI_DOCK_DELIVERY_CHECK", "1").strip() != "0"
         queue_if_busy = bool(params.get("queue_if_busy", True))
         try:
@@ -2948,6 +3166,7 @@ class GeminiDockDaemon:
             extra_constraints=extra_constraints,
             auto_context=auto_context,
             is_followup=bool(conv_id),
+            write_scope=write_scope,
         )
         brief_path.write_text(full_brief, encoding="utf-8")
 
@@ -2983,6 +3202,10 @@ class GeminiDockDaemon:
         rec.base_effective_mount = base_effective_mount
         rec.task_type = task_type
         rec.auto_prepare = auto_prepare
+        rec.auto_scale = auto_scale
+        rec.write_scope = write_scope
+        rec.verify_cmd = verify_cmd
+        rec.max_repair_turns = max_repair_turns
         rec.delivery_check = delivery_check
         if mode != "plan":
             rec.pre_git_status = _git_status_snapshot(project_dir)
@@ -3016,6 +3239,7 @@ class GeminiDockDaemon:
                     "model_warning": rec.model_warning,
                     "model_routed_from": rec.model_routed_from,
                     "task_type": rec.task_type,
+                    "write_scope": list(rec.write_scope),
                     "auto_prepared_slot": rec.auto_prepared_slot,
                     "machine_id": self.machine_id,
                 }
@@ -3053,6 +3277,7 @@ class GeminiDockDaemon:
                     "queue_reason": rec.queue_reason,
                     "model_requested": rec.model_requested,
                     "task_type": rec.task_type,
+                    "write_scope": list(rec.write_scope),
                     "machine_id": self.machine_id,
                 }
             if should_retry and not queue_if_busy and time.time() < slot_deadline:
@@ -3132,6 +3357,14 @@ class GeminiDockDaemon:
                     return
             except OSError:
                 pass
+            quiet_sec = max(0.0, float(os.environ.get("GEMINI_DOCK_EMPTY_RESULT_QUIET_SEC", DEFAULT_EMPTY_RESULT_QUIET_SEC)))
+            has_content = False
+            try:
+                has_content = rec.result_path.is_file() and bool(rec.result_path.read_text(encoding="utf-8", errors="replace").strip())
+            except OSError:
+                has_content = False
+            if quiet_sec > 0.0 and not has_content and (now - rec.started_ts) < quiet_sec:
+                return
             last_seen = max(rec.last_activity_ts, rec.last_result_growth_ts, rec.last_continue_attempt_ts)
             if (now - last_seen) >= idle_continue_sec:
                 if rec.no_progress_continues < MAX_CONTINUE_COUNT and rec.continue_count < MAX_TOTAL_CONTINUE_COUNT:
@@ -3188,6 +3421,9 @@ class GeminiDockDaemon:
                             pass
                         msg_tag = "auto_continue_maybe_sent" if _is_maybe_sent(c_data) else f"auto_continue ({rec.continue_count})"
                         rec.emit({"event": "progress", "liveness": "streaming", "message": msg_tag})
+                    elif c_code == 11 and (c_now - rec.last_activity_ts) < 180.0:
+                        rec.last_continue_attempt_ts = c_now
+                        rec.emit({"event": "progress", "liveness": "screen_locked", "message": "screen_locked_workspace_active"})
                     else:
                         rec.continue_send_fails += 1
                         rec.last_continue_attempt_ts = c_now
@@ -3467,6 +3703,7 @@ class GeminiDockDaemon:
         try:
             while not self._stop_event.is_set() and not rec.cancelled and rec.status == "running":
                 now = time.time()
+                self._probe_task_workspace_activity(rec, now)
 
                 # 1. Incremental result.md tail (stat-guarded single read + in-memory DONE check)
                 try:
@@ -3574,6 +3811,50 @@ class GeminiDockDaemon:
                                 rec.emit({"event": "delta", "text": rem_delta, "liveness": "streaming"})
                             if rec.mode != "plan" and rec.pre_git_status is not None:
                                 rec.changed_files, rec.diff_stat = _git_delivery_diff(rec.project_dir, rec.pre_git_status)
+                            violations = audit_write_scope(rec.changed_files, rec.write_scope) if rec.write_scope else []
+                            if rec.verify_cmd:
+                                v_res = run_host_verify(rec.project_dir, rec.verify_cmd)
+                                rec.verify_ok = bool(v_res.get("ok"))
+                                rec.verify_exit_code = int(v_res.get("exit_code") or 0)
+                                rec.verify_output_tail = str(v_res.get("output_tail") or "")
+                            if violations or (rec.verify_cmd and rec.verify_ok is False):
+                                if rec.repair_turns < rec.max_repair_turns and rec.conv_id:
+                                    rec.repair_turns += 1
+                                    _strip_trailing_done(rec.result_path)
+                                    last_stat_key = None
+                                    rel_task = os.path.relpath(os.path.realpath(str(rec.task_dir)), os.path.realpath(rec.mount_dir))
+                                    host_tag = f"[host={self.machine_id}] " if self.machine_id else ""
+                                    repair_parts: list[str] = []
+                                    if violations:
+                                        repair_parts.append(
+                                            f"1) 检测到越界修改了 write_scope ({', '.join(rec.write_scope)}) 之外的文件：{', '.join(violations)}，请立即恢复这些越界文件。"
+                                        )
+                                    if rec.verify_cmd and rec.verify_ok is False:
+                                        repair_parts.append(
+                                            f"2) 宿主机验收命令 `{rec.verify_cmd}` 失败 (exit {rec.verify_exit_code})，报错输出尾部：\n```\n{rec.verify_output_tail[-1800:]}\n```\n请根据真实报错修复源码。"
+                                        )
+                                    r_prompt = (
+                                        f"{host_tag}【自动验收修复·第 {rec.repair_turns}/{rec.max_repair_turns} 轮】\n"
+                                        + "\n".join(repair_parts)
+                                        + f"\n修复后更新 {rel_task}/result.md（绝对路径 {rec.result_path}），完成后最后一行单独写 DONE。"
+                                    )
+                                    r_args = ["continue-conv", "--conv-id", rec.conv_id, "--mount-dir", rec.mount_dir, "--prompt", r_prompt, "--skip-post-wait"]
+                                    if self.machine_id:
+                                        r_args += ["--machine-id", self.machine_id]
+                                    if rec.requested_model:
+                                        r_args += ["--model", rec.requested_model]
+                                    r_code, r_data = self.ax.call(r_args, priority=PRIORITY_DISPATCH)
+                                    if (r_code == 0 and isinstance(r_data, dict) and r_data.get("ok") and r_data.get("continued")) or _is_maybe_sent(r_data):
+                                        rec.last_activity_ts = time.time()
+                                        rec.emit({"event": "progress", "liveness": "repairing", "message": f"auto_repair ({rec.repair_turns}/{rec.max_repair_turns})"})
+                                        self._save_task_state(rec)
+                                        time.sleep(poll_file_sec)
+                                        continue
+                                rec.scope_violations = violations
+                                rec.lane_status = "scope_violation" if violations else "verify_failed"
+                            else:
+                                rec.scope_violations = []
+                                rec.lane_status = "repaired" if rec.repair_turns > 0 else "passed"
                             slot_turns_val = 0
                             slot_is_stale = False
                             if rec.conv_id:
@@ -3603,13 +3884,24 @@ class GeminiDockDaemon:
                                     "slot_turns": rec.slot_turns,
                                     "followup_recommended": rec.followup_recommended,
                                     "auto_prepared_slot": rec.auto_prepared_slot,
+                                    "repair_turns": rec.repair_turns,
+                                    "verify_ok": rec.verify_ok,
+                                    "verify_exit_code": rec.verify_exit_code,
+                                    "verify_output_tail": rec.verify_output_tail,
+                                    "scope_violations": list(rec.scope_violations),
+                                    "lane_status": rec.lane_status,
                                 },
                             ):
                                 self._save_task_state(rec)
                             return
 
-                # 2. Timeout check (with incremental auto-extend on recent activity or growth)
+                # 2. Timeout check (with pre-timeout DONE & workspace activity recheck)
                 if now >= rec.deadline_ts:
+                    done_last, _ = _check_result_done(rec.result_path)
+                    if done_last:
+                        last_stat_key = None
+                        continue
+                    self._probe_task_workspace_activity(rec, now, force=True)
                     alive_mtime = 0.0
                     try:
                         ap = rec.task_dir / ".alive"

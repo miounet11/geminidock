@@ -28,7 +28,7 @@ if str(SCRIPT_DIR) not in sys.path:
 from geminidockd import DaemonClient, normalize_conv_id  # noqa: E402
 
 ACP_PROTOCOL_VERSION = 1
-SERVER_VERSION = "2.4.0"
+SERVER_VERSION = "3.0.0"
 
 _STDOUT_LOCK = threading.Lock()
 
@@ -514,24 +514,38 @@ class ACPServer:
 
         with sess.lock:
             git_before = _git_status_map(sess.cwd)
+            write_scope = merged_meta.get("writeScope") if isinstance(merged_meta.get("writeScope"), list) else []
+            verify_cmd = str(merged_meta.get("verifyCmd") or "").strip()
             try:
-                sub = self.daemon.call(
-                    "submit_task",
-                    {
-                        "dir": sess.cwd,
-                        "brief_text": prompt_text,
-                        "conv_id": sess.conv_id,
-                        "timeout": timeout_min,
-                        "mode": sess.mode,
-                        "clean_repo": sess.clean_repo,
-                        "no_reserve": False,
-                        "model": sess.model,
-                        "queue_if_busy": True,
-                        "serialize_repo_writes": True,
-                        "extra_constraints": "\n".join(constraints),
-                    },
-                    timeout_sec=180.0,
-                )
+                max_repair_turns = max(0, min(5, int(merged_meta.get("maxRepairTurns") if merged_meta.get("maxRepairTurns") is not None else 2)))
+            except (ValueError, TypeError):
+                max_repair_turns = 2
+            task_type = str(merged_meta.get("taskType") or "auto").strip()
+            if "noReserve" in merged_meta:
+                no_reserve = bool(merged_meta["noReserve"])
+            else:
+                no_reserve = bool(write_scope or merged_meta.get("readOnly") or sess.mode == "plan")
+            sub_payload: dict[str, Any] = {
+                "dir": sess.cwd,
+                "brief_text": prompt_text,
+                "conv_id": sess.conv_id,
+                "timeout": timeout_min,
+                "mode": sess.mode,
+                "task_type": task_type,
+                "clean_repo": sess.clean_repo,
+                "no_reserve": no_reserve,
+                "model": sess.model,
+                "queue_if_busy": True,
+                "serialize_repo_writes": True,
+                "write_scope": write_scope,
+                "verify_cmd": verify_cmd,
+                "max_repair_turns": max_repair_turns,
+                "auto_prepare": True,
+                "auto_scale": True,
+                "extra_constraints": "\n".join(constraints),
+            }
+            try:
+                sub = self.daemon.call("submit_task", sub_payload, timeout_sec=180.0)
             except Exception as exc:
                 _send_error(req_id, -32603, f"submit_task failed: {exc}")
                 return
@@ -612,7 +626,22 @@ class ACPServer:
                     })
                     send_progress("tool_allowed", "running_tool")
                 elif etype == "progress":
-                    send_progress(str(ev.get("message") or "progress"), str(ev.get("liveness") or "streaming"))
+                    liveness = str(ev.get("liveness") or "streaming")
+                    msg_txt = str(ev.get("message") or "progress")
+                    if liveness in ("editing_files", "repairing"):
+                        if ttfb_ms is None:
+                            ttfb_ms = max(1, int((time.monotonic() - started) * 1000))
+                        _notify("session/update", {
+                            "sessionId": sid,
+                            "update": {
+                                "sessionUpdate": "agent_thought_chunk",
+                                "content": {"type": "text", "text": f"[geminidock] {msg_txt}\n"},
+                            },
+                        })
+                        ev_t = "file_activity" if liveness == "editing_files" else "repair"
+                        send_progress(ev_t, "running_tool")
+                    else:
+                        send_progress(msg_txt, liveness)
                 elif etype == "heartbeat":
                     send_progress("heartbeat", "waiting_first_byte" if ttfb_ms is None else "streaming")
                 elif etype in ("done", "error", "cancelled"):
@@ -628,7 +657,9 @@ class ACPServer:
             sess.active_task_id = ""
             sess.turns += 1
             git_after = _git_status_map(sess.cwd)
-            changed_files = _diff_git_changed_files(git_before, git_after)
+            git_changed = _diff_git_changed_files(git_before, git_after)
+            daemon_changed = list(final_ev.get("changed_files") or [])
+            changed_files = sorted(set(git_changed) | set(daemon_changed))
 
             ftype = final_ev.get("event")
             if ftype == "done":
@@ -643,8 +674,14 @@ class ACPServer:
                         "result_path": final_ev.get("result_path") or sub.get("result_path"),
                         "dispatch_sec": sub.get("dispatch_sec"),
                         "elapsed_sec": final_ev.get("elapsed_sec"),
-                        "model_name": sub.get("model_name") or "",
+                        "model_name": final_ev.get("model_name") or sub.get("model_name") or "",
                         "model_switched": bool(sub.get("model_switched", False)),
+                        "lane_status": final_ev.get("lane_status") or "",
+                        "repair_turns": int(final_ev.get("repair_turns") or 0),
+                        "scope_violations": list(final_ev.get("scope_violations") or []),
+                        "verify_ok": final_ev.get("verify_ok"),
+                        "verify_exit_code": final_ev.get("verify_exit_code"),
+                        "verify_output_tail": final_ev.get("verify_output_tail") or "",
                     },
                 })
                 return

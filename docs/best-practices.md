@@ -2,7 +2,7 @@
 
 [← 返回中文 README](../README.md) | [多机升级提示词](multi-mac-prompt.md)
 
-GeminiDock 从 **v2.3.2 / v2.4.0** 起把这套最佳实践内置为 4 层默认机制，并在 **v2.4.0** 进一步实现了「零感知自愈 + 多倍效率并发 + 上下文/交付自动闭环」——只需在每台 Mac 运行一次 `bash install.sh` 与 `bash ~/.local/share/geminidock/scripts/setup-agent.sh --agent all`，以后该机上的**所有项目**都会自动默认按最佳实践运行：
+GeminiDock 从 **v3.0.0** 起全面对齐 `clavuecli` ACP 多路编排能力：支持同仓互不重叠 `write_scope` 真并发、原生 DAG `lanes` + APFS CoW 隔离（`<mount>/.geminidock-workspaces/`）、弹性扩槽至 6 并发、宿主机 `verify_cmd` 自动修复闭环以及多信号工作区保活——只需在每台 Mac 运行一次 `bash install.sh` 与 `bash ~/.local/share/geminidock/scripts/setup-agent.sh --agent all`，以后该机上的**所有项目**都会自动默认按最佳实践运行：
 
 1. **全局规则层**（[templates/command-rules.md](../templates/command-rules.md)）：`setup-agent.sh` 自动注入 Antigravity、Codex、Claude Code、Cursor、Clavue、Grok Build 的全局规则文件。
 2. **全局 Skill 层**（[skills/gemini-app/SKILL.md](../skills/gemini-app/SKILL.md)）：写入 `~/.agents/skills/gemini-app/` 等宿主目录（避开 `~/.gemini/config/skills/` 防套娃）。
