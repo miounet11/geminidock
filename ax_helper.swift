@@ -59,7 +59,7 @@ let kRenameMenuItemDepth = 8 // 依据: AXMenu 内部扫描 AXMenuItem 的深度
 let kRenameParentMaxHops = 3 // 依据: 从 sidebar.conversation 按钮沿 AXParent 向上找行容器与更多按钮的最大层数
 let kRenamePollIntervalMs: UInt32 = 40 // 依据: 侧栏重命名菜单与输入框轮询间隔 40ms，兼顾响应速度与 AX IPC 开销
 
-let kMaxModelCycleSteps = 10 // 依据: Gemini.app 模型列表最多约 4-8 档，上限 10 步防死循环
+let kMaxModelCycleSteps = 24 // 依据: Gemini.app 多模型×多思考等级（含 xhigh/高/中/低/自动）可达 12-16 步，上限 24 步确保完整遍历
 let kModelSwitchWaitSec: Double = 0.8 // 依据: 按下「下一个模型」菜单项后等待 tab_stop_model_selector 文案刷新的上限
 let kSidebarPressMaxRetries = 3 // 依据: SwiftUI 虚拟化侧栏重排偶发 AXError -25202/-25204，重定位句柄最多重试 3 次
 let kVerifiedSlotCacheTTLSec: Double = 600.0 // 依据: serve 常驻会话槽位挂载校验缓存 10 分钟，避免每次派发全正文遍历
@@ -3062,18 +3062,78 @@ func extractModelName(fromLabel raw: String) -> String {
     return s
 }
 
-func stripModelReasoningSuffix(_ raw: String) -> String {
+func parseModelAndEffort(_ raw: String) -> (base: String, effortRank: Int?, explicitEffort: Bool) {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard let colonIdx = trimmed.lastIndex(of: ":") else { return trimmed }
-    let base = String(trimmed[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
-    let suffix = String(trimmed[trimmed.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-    let reasoningSuffixes: Set<String> = [
-        "highest", "xhigh", "high", "medium", "med", "low", "minimal", "min", "max", "default", "thinking", "fast"
-    ]
-    if !base.isEmpty && reasoningSuffixes.contains(suffix) {
-        return base
+    if trimmed.isEmpty { return ("", nil, false) }
+
+    func effortRankForToken(_ tok: String) -> Int? {
+        switch tok {
+        case "xhigh", "extra_high", "extra-high", "extra high", "extra", "highest", "max", "deep_think", "deep think", "超高", "极高", "最高", "深度思考":
+            return 5
+        case "high", "extended", "高":
+            return 4
+        case "medium", "med", "standard", "中", "中等", "标准":
+            return 3
+        case "default", "normal", "默认":
+            return 2
+        case "low", "低":
+            return 1
+        case "minimal", "min", "最低", "极低":
+            return 0
+        default:
+            return nil
+        }
     }
-    return trimmed
+
+    if let colonIdx = trimmed.lastIndex(of: ":") {
+        let base = String(trimmed[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = String(trimmed[trimmed.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !base.isEmpty, let r = effortRankForToken(suffix) {
+            return (base, r, true)
+        }
+        if !base.isEmpty, ["thinking", "fast"].contains(suffix) {
+            return (base, suffix == "fast" ? 1 : 4, true)
+        }
+    }
+
+    // 处理空格/下划线分隔的思考等级，如 "Neon xhigh" / "Neon Extra High" / "Neon 高" / "Neon 中" / "Neon 超高"
+    let twoWordSuffixes = ["extra high", "deep think"]
+    for tw in twoWordSuffixes {
+        if trimmed.hasSuffix(" " + tw) {
+            let base = String(trimmed.dropLast(tw.count + 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !base.isEmpty, let r = effortRankForToken(tw) {
+                return (base, r, true)
+            }
+        }
+    }
+    if let spaceIdx = trimmed.lastIndex(of: " ") {
+        let base = String(trimmed[..<spaceIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let suffix = String(trimmed[trimmed.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !base.isEmpty, let r = effortRankForToken(suffix) {
+            return (base, r, true)
+        }
+    }
+    return (trimmed, nil, false)
+}
+
+func desiredEffortForSpec(_ rawSpec: String) -> (targetRank: Int, preferMax: Bool) {
+    let trimmed = rawSpec.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let parsed = parseModelAndEffort(trimmed)
+    if ["strongest", "heavy", "highest", "max", "best", "最强", "最高"].contains(parsed.base) {
+        return (5, true)
+    }
+    if ["fast", "light", "quick", "快速", "轻量"].contains(parsed.base) {
+        return (2, false)
+    }
+    if parsed.explicitEffort, let r = parsed.effortRank {
+        return (r, r >= 5)
+    }
+    // 裸传模型名（如 "neon" / "carbon"）默认选该模型最高思考等级（如 xhigh / 高）
+    return (5, true)
+}
+
+func stripModelReasoningSuffix(_ raw: String) -> String {
+    return parseModelAndEffort(raw).base
 }
 
 func expandModelPreferenceList(_ rawSpec: String) -> [String] {
@@ -3093,7 +3153,7 @@ func expandModelPreferenceList(_ rawSpec: String) -> [String] {
                 .filter { !$0.isEmpty }
             if !parsed.isEmpty { return parsed }
         }
-        return ["carbon", "neon", "ultra", "pro", "thinking"]
+        return ["neon", "carbon", "ultra", "pro", "thinking"]
     }
     if ["fast", "light", "quick", "快速", "轻量"].contains(spec) {
         return ["hydrogen", "fast", "flash", "auto"]
@@ -3122,24 +3182,39 @@ func modelNameMatchesToken(_ modelName: String, token: String) -> Bool {
 
 func fallbackModelPreferenceList(_ rawSpec: String) -> [String] {
     let spec = stripModelReasoningSuffix(rawSpec)
+    if spec.hasPrefix("neon") {
+        return ["carbon", "ultra", "pro", "thinking", "hydrogen", "auto"]
+    }
     if spec.hasPrefix("carbon") {
         return ["neon", "ultra", "pro", "thinking", "hydrogen", "auto"]
-    }
-    if spec.hasPrefix("neon") {
-        return ["carbon", "pro", "thinking", "hydrogen", "auto"]
     }
     if ["hydrogen", "fast", "light", "quick", "flash", "快速", "轻量"].contains(spec) {
         return ["flash", "fast", "auto", "neon"]
     }
-    return ["carbon", "neon", "ultra", "pro", "thinking", "hydrogen", "auto"]
+    return ["neon", "carbon", "ultra", "pro", "thinking", "hydrogen", "auto"]
 }
 
 func pickBestModel(candidates: [String], targetSpec: String) -> String? {
     let prefs = expandModelPreferenceList(targetSpec)
+    let desire = desiredEffortForSpec(targetSpec)
     for token in prefs {
-        if let hit = candidates.first(where: { modelNameMatchesToken($0, token: token) }) {
-            return hit
+        let matching = candidates.filter { modelNameMatchesToken($0, token: token) }
+        if matching.isEmpty { continue }
+        if matching.count == 1 { return matching[0] }
+        let ranked = matching.enumerated().sorted { a, b in
+            let ra = parseModelAndEffort(a.element).effortRank ?? 2
+            let rb = parseModelAndEffort(b.element).effortRank ?? 2
+            if desire.preferMax {
+                if ra != rb { return ra > rb }
+                return a.offset < b.offset
+            }
+            let da = abs(ra - desire.targetRank)
+            let db = abs(rb - desire.targetRank)
+            if da != db { return da < db }
+            if ra != rb { return ra < rb }
+            return a.offset < b.offset
         }
+        return ranked.first?.element
     }
     return nil
 }
@@ -3322,8 +3397,17 @@ func switchModelBackground(
     }
 
     let prefs = expandModelPreferenceList(trimmedSpec)
-    if let topPref = prefs.first, modelNameMatchesToken(initial.cleanName, token: topPref) {
-        return (true, false, initial.rawLabel, initial.cleanName, [initial.cleanName], nil)
+    let desire = desiredEffortForSpec(trimmedSpec)
+    func isAlreadyBestModel(_ name: String) -> Bool {
+        guard let topPref = prefs.first, modelNameMatchesToken(name, token: topPref) else { return false }
+        if let cachedOrder = cache?.modelCycleOrder, !cachedOrder.isEmpty {
+            return pickBestModel(candidates: cachedOrder, targetSpec: trimmedSpec) == name
+        }
+        let rank = parseModelAndEffort(name).effortRank ?? 2
+        return rank == desire.targetRank
+    }
+    if isAlreadyBestModel(initial.cleanName) {
+        return (true, false, initial.rawLabel, initial.cleanName, cache?.modelCycleOrder ?? [initial.cleanName], nil)
     }
 
     let nextModelTitles: Set<String> = ["下一个模型", "Next Model", "下一個模型"]
@@ -3361,14 +3445,9 @@ func switchModelBackground(
         }
         curRaw = step.raw
         curName = step.clean
-        if prefs.count == 1, modelNameMatchesToken(curName, token: prefs[0]) {
+        if isAlreadyBestModel(curName) {
             if !seenOrder.contains(curName) { seenOrder.append(curName) }
-            if let c = cache { c.modelCycleOrder = seenOrder }
-            return (true, curName != initial.cleanName, curRaw, curName, seenOrder, nil)
-        }
-        if prefs.count > 1, let topPref = prefs.first, modelNameMatchesToken(curName, token: topPref) {
-            if !seenOrder.contains(curName) { seenOrder.append(curName) }
-            if let c = cache { c.modelCycleOrder = seenOrder }
+            if let c = cache, c.modelCycleOrder.isEmpty { c.modelCycleOrder = seenOrder }
             return (true, curName != initial.cleanName, curRaw, curName, seenOrder, nil)
         }
         if curName == initial.cleanName {

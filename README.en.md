@@ -57,7 +57,7 @@ geminidock prepare-pool --dir ~/dev --count 3
 bash ~/.local/share/geminidock/scripts/doctor.sh
 ```
 
-In v3.1.0+, `geminidock upgrade` handles source sync, native `swiftc` compilation (skipped automatically when `ax_helper.swift` is unchanged to preserve macOS TCC trust), legacy state repair, `setup-agent.sh --agent all`, failed-slot cleanup, and `doctor.sh`. It only asks you to restart host apps when `mcp_server.py` actually changed.
+In v3.2.0+, `g:` coding tasks default to `strongest` (**Neon xhigh**-first with thinking-level scoring and cooldown fallback to Carbon), cross-project coding tasks prefer pristine `turns=0` slots, `shared` concurrent `write_scope` never reverts teammate edits, and `geminidock upgrade` handles source sync, native `swiftc` compilation (skipped automatically when `ax_helper.swift` is unchanged to preserve macOS TCC trust), legacy state repair, `setup-agent.sh --agent all`, failed-slot cleanup, and `doctor.sh`. It only asks you to restart host apps when `mcp_server.py` actually changed.
 
 ---
 

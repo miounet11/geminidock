@@ -172,9 +172,9 @@ EOF
     exec env GEMINIDOCK_BOOTSTRAPPED=1 bash "$MANAGED_SRC_DIR/install.sh" ${FWD_ARGS[@]+"${FWD_ARGS[@]}"}
   fi
 
-  local INSTALL_VERSION="3.1.0"
+  local INSTALL_VERSION="3.2.0"
   if [[ -f "$SCRIPT_DIR/VERSION" ]]; then
-    INSTALL_VERSION="$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo '3.1.0')"
+    INSTALL_VERSION="$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo '3.2.0')"
   fi
 
   local BIN_DIR="$HOME/.local/bin"
@@ -303,12 +303,14 @@ PY
         fi
       fi
     fi
-    # 兜底清理绑定同一 STATE_DIR 的滞留守护进程及真正的孤儿（PPID=1）进程（绝不误杀宿主应用挂载中的 mcp_server.py）
+    # 兜底清理绑定同一 STATE_DIR 的滞留守护进程、已不存在临时目录的泄漏测试守护进程及真正的孤儿（PPID=1）进程（绝不误杀宿主应用挂载中的 mcp_server.py）
     python3 - "$STATE_DIR" "$INSTALL_DIR" <<'PY' >/dev/null 2>&1 || true
-import os, signal, subprocess, sys
+import os, re, signal, subprocess, sys
 state_dir = sys.argv[1]
 install_dir = sys.argv[2]
 p = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=5)
+leaked_daemon_pids = set()
+rows = []
 for ln in p.stdout.splitlines():
     parts = ln.strip().split(None, 2)
     if len(parts) < 3:
@@ -321,10 +323,20 @@ for ln in p.stdout.splitlines():
     args = parts[2]
     if pid == os.getpid():
         continue
+    rows.append((pid, ppid, args))
+    if "geminidockd.py" in args:
+        if state_dir in args:
+            leaked_daemon_pids.add(pid)
+        else:
+            m = re.search(r"--state-dir\s+(\S+)", args)
+            if m and not os.path.isdir(m.group(1)):
+                leaked_daemon_pids.add(pid)
+
+for pid, ppid, args in rows:
     kill_it = False
-    if "geminidockd.py" in args and state_dir in args:
+    if pid in leaked_daemon_pids:
         kill_it = True
-    elif ppid == 1 and f"{install_dir}/gemini-ax-helper serve" in args:
+    elif "gemini-ax-helper serve" in args and (ppid in leaked_daemon_pids or (ppid == 1 and not os.path.exists(args.split()[0])) or (ppid == 1 and f"{install_dir}/gemini-ax-helper serve" in args)):
         kill_it = True
     elif ppid == 1 and f"{install_dir}/mcp_server.py" in args:
         kill_it = True
@@ -596,7 +608,7 @@ PY
 
   # 6. 启动守护进程、清理坏槽并给出精准的 MCP 重启提示
   if [[ "$DRY_RUN" -eq 0 ]]; then
-    if [[ -f "$INSTALL_DIR/geminidockd.py" ]]; then
+    if [[ "${GEMINI_APP_RUN_USE_DAEMON:-1}" != "0" && "${GEMINI_APP_RUN_NO_DAEMON:-0}" != "1" && -f "$INSTALL_DIR/geminidockd.py" ]]; then
       python3 - "$INSTALL_DIR" <<'PY' >/dev/null 2>&1 || true
 import sys
 sys.path.insert(0, sys.argv[1])

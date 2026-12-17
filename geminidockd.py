@@ -41,6 +41,7 @@ from fleet_engine import (  # noqa: E402
     audit_write_scope,
     normalize_write_scope,
     run_host_verify,
+    scope_matches_path,
     write_scopes_conflict,
 )
 
@@ -56,7 +57,7 @@ DEFAULT_RESERVE_SEC = 60.0
 DEFAULT_POLL_FILE_SEC = 0.3
 DEFAULT_POLL_TICK_SEC = 4.0
 DEFAULT_IDLE_CONTINUE_SEC = 30.0
-DEFAULT_EMPTY_RESULT_QUIET_SEC = 600.0
+DEFAULT_EMPTY_RESULT_QUIET_SEC = 180.0
 DEFAULT_NEEDS_ATTENTION_SEC = 300.0
 DEFAULT_HELPER_TIMEOUT_SEC = 150.0
 DEFAULT_DISPATCH_TIMEOUT_SEC = 480.0
@@ -69,7 +70,7 @@ MAX_TOTAL_CONTINUE_COUNT = 12
 MAX_CONTINUE_SEND_FAILS = 3
 DEFAULT_EXTEND_STEP_SEC = 300.0
 DEFAULT_EXTEND_ACTIVE_WINDOW_SEC = 600.0
-DEFAULT_MAX_SLOT_TURNS = 8
+DEFAULT_MAX_SLOT_TURNS = 6
 DEFAULT_MAX_SLOT_BACKUP_MB = 200.0
 DEFAULT_BACKUP_STALL_SEC = 15.0
 DEFAULT_TASK_MEM_TTL_SEC = 1800.0
@@ -110,7 +111,7 @@ def _read_daemon_version() -> str:
                 return v
     except OSError:
         pass
-    return "3.1.0"
+    return "3.2.0"
 
 
 DAEMON_VERSION = _read_daemon_version()
@@ -235,7 +236,7 @@ def detect_brief_model_request(brief_text: str, explicit_model: str = "", mode: 
             return "fast"
     if mode == "plan":
         return os.environ.get("GEMINI_DOCK_DEFAULT_PLAN_MODEL", "strongest").strip()
-    return os.environ.get("GEMINI_DOCK_DEFAULT_MODEL", "").strip()
+    return os.environ.get("GEMINI_DOCK_DEFAULT_MODEL", "strongest").strip()
 
 
 def _now_iso() -> str:
@@ -889,7 +890,7 @@ def _detect_task_type(brief_text: str, mode: str, explicit_task_type: str = "") 
     if exp in ("plan", "review", "implement", "research"):
         return exp
     if mode == "plan":
-        if re.search(r"(联网|网页|搜索|查文档|最新文档|官方文档|search|browse|research|调研|检索)", brief_text or "", re.IGNORECASE):
+        if re.search(r"(【联网调研】|google:search|google:browse|联网检索|联网调研|联网搜索|联网查|在线查最新|浏览.*https?://|研读.*https?://)", brief_text or "", re.IGNORECASE):
             return "research"
         if re.search(r"(审查|review|diff|audit|找\s*bug|隐患|漏洞)", brief_text or "", re.IGNORECASE):
             return "review"
@@ -926,7 +927,12 @@ def _git_workspace_context(project_dir: Path) -> str:
     commits = [ln.strip() for ln in (lg.stdout.splitlines() if lg.returncode == 0 else []) if ln.strip()][:3]
     if commits:
         lines.append(f"- 最近提交: {' | '.join(commits)}")
-    dirty = [ln.rstrip() for ln in (st.stdout.splitlines() if st.returncode == 0 else []) if ln.strip()][:15]
+    dirty_raw = [ln.rstrip() for ln in (st.stdout.splitlines() if st.returncode == 0 else []) if ln.strip()]
+    dirty = [
+        ln for ln in dirty_raw
+        if not any(tok in ln for tok in (".tmp-", ".DS_Store", ".gemini-task", ".geminidock-tasks", ".geminidock-workspaces"))
+        and not ln.endswith(".bak")
+    ][:15]
     if dirty:
         lines.append(f"- 当前工作区改动 ({len(dirty)} 项): " + "; ".join(dirty[:8]) + (" ..." if len(dirty) > 8 else ""))
     else:
@@ -943,7 +949,7 @@ def _git_status_snapshot(project_dir: Path) -> dict[str, str] | None:
         if chk.returncode != 0 or chk.stdout.strip().lower() != "true":
             return None
         st = subprocess.run(
-            ["git", "-C", str(project_dir), "status", "--porcelain"],
+            ["git", "-C", str(project_dir), "status", "--porcelain", "-uall"],
             capture_output=True, text=True, timeout=1.5,
         )
         if st.returncode != 0:
@@ -1004,10 +1010,10 @@ def _compose_enhanced_brief(
         header_lines.append(extra_constraints)
     if auto_context and not is_followup:
         protocols = {
-            "plan": "【执行协议·架构规划】先读取真实源码再设计；分条输出「现状与根因 / 改动文件与精确方案 / 边界与风险 / 宿主机验收步骤」，关键结论附 文件路径:行号；严禁改文件，阶段性增量更新 result.md。",
-            "review": "【执行协议·代码审查】先读取真实源码与当前变更；仅列高置信度真实问题（逻辑缺陷/竞态/边界/安全），每条附 文件路径:行号、触发路径与最小修复；严禁改文件。",
-            "research": "【执行协议·联网调研】主动使用内置 google:search 与 google:browse 查最新一手官方文档与版本说明，结论必须附真实来源 URL 与核实要点，严禁凭旧记忆编造，严禁改代码。",
-            "implement": "【执行协议·工程实现】先读目标文件与邻近测试保持风格一致，坚持最小改动；严禁执行 git commit/push、gh、ssh 及依赖宿主机 nvm/代理的命令；每完成一阶段增量写入 result.md，最终包含「改动文件清单 / 关键改动 / 自检或待宿主机验证项 / 遗留风险」。",
+            "plan": "【执行协议·深度架构规划】先通读相关真实源码与调用链，再做系统级方案设计；输出「现状与根因 / 完整改动方案（精确到文件路径、函数签名与边界处理）/ 风险与回滚 / 宿主机验收标准」，关键结论附 文件路径:行号；严禁改文件，分阶段更新 result.md。",
+            "review": "【执行协议·深度代码审查】先通读目标源码与最新 diff；聚焦高置信度真实缺陷（逻辑/并发竞态/数据一致性/边界/安全/回归），每条附 文件路径:行号、触发路径与完整修复方案；严禁改文件。",
+            "research": "【执行协议·联网深度调研】主动使用内置 google:search 与 google:browse 查最新一手官方文档与仓库源码，核实版本与 API 细节，所有关键结论附真实来源 URL，严禁凭旧记忆编造，严禁改代码。",
+            "implement": "【执行协议·高质量工程实现】先通读目标模块、上下游调用方与邻近测试，彻底理解约定与边界后再动手；追求完整、健壮、可维护的生产级实现，严禁偷工减料、严禁留 TODO/占位/空壳代码；保持类型、错误处理与测试覆盖完整；严禁执行 git commit/push、gh、ssh 及依赖宿主机 nvm/代理的命令；每完成一阶段增量写入 result.md，最终包含「改动文件清单 / 关键实现与设计要点 / 自检或待宿主机验证项 / 遗留风险」。",
         }
         proto = protocols.get(task_type)
         if proto:
@@ -1383,8 +1389,9 @@ class GeminiDockDaemon:
 
         def scan_mount(mdir: str, allow_reserved: bool, allow_cooldown: bool = False, fresh_only: bool = False) -> tuple[list[str], list[str]]:
             mcanon = os.path.realpath(mdir)
+            proj_canon = os.path.realpath(project_dir)
             exclude_stale = os.environ.get("GEMINI_DOCK_EXCLUDE_STALE_SLOTS", "1").strip() != "0"
-            fresh_pref: list[tuple[int, float, str]] = []
+            fresh_pref: list[tuple[int, int, float, str]] = []
             stale_pref: list[tuple[int, float, str]] = []
             res_idle: list[tuple[int, float, int, str]] = []
             cooldown_idle: list[tuple[int, float, int, str]] = []
@@ -1435,10 +1442,14 @@ class GeminiDockDaemon:
                     if is_stale:
                         stale_pref.append((int(entry.get("turns") or 0), last_used, cid))
                     else:
-                        fresh_pref.append((int(entry.get("turns") or 0), last_used, cid))
+                        turns_val = int(entry.get("turns") or 0)
+                        raw_lp = str(entry.get("last_project_dir") or "").strip()
+                        last_proj = os.path.realpath(raw_lp) if raw_lp else ""
+                        affinity = 0 if turns_val == 0 else (1 if last_proj == proj_canon else 2)
+                        fresh_pref.append((affinity, turns_val, last_used, cid))
                 elif emount != mcanon:
                     excl.append(cid)
-            fresh_pref.sort(key=lambda x: (x[0], x[1], x[2]))
+            fresh_pref.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
             stale_pref.sort(key=lambda x: (x[0], x[1], x[2]))
             if fresh_pref:
                 for _, _, _, rcid in res_idle:
@@ -1448,8 +1459,8 @@ class GeminiDockDaemon:
                 if fresh_only:
                     for _, _, scid in stale_pref:
                         excl.append(scid)
-                    return [x[2] for x in fresh_pref], sorted(set(excl))
-                return [x[2] for x in fresh_pref] + [x[2] for x in stale_pref], sorted(set(excl))
+                    return [x[3] for x in fresh_pref], sorted(set(excl))
+                return [x[3] for x in fresh_pref] + [x[2] for x in stale_pref], sorted(set(excl))
             if not fresh_only and stale_pref:
                 for _, _, _, rcid in res_idle:
                     excl.append(rcid)
@@ -1703,22 +1714,25 @@ class GeminiDockDaemon:
         until = time.time() + cooldown_sec
         warn_l = warn.lower()
         req_l = (requested_model or "").strip().lower()
+        req_base = req_l.split(":", 1)[0].split()[0] if req_l else ""
         actual_l = str(resp.get("model_name") or "").strip().lower()
-        if "carbon" in warn_l or (req_l in ("carbon", "strongest", "heavy", "best", "pro") and actual_l != "carbon"):
-            self._model_cooldown_until["carbon"] = until
-        elif "neon" in warn_l or (req_l == "neon" and actual_l != "neon"):
+        if "neon" in warn_l or (req_base in ("strongest", "heavy", "highest", "best", "pro", "neon") and "neon" not in actual_l):
             self._model_cooldown_until["neon"] = until
+        elif "carbon" in warn_l or (req_base == "carbon" and "carbon" not in actual_l):
+            self._model_cooldown_until["carbon"] = until
 
     def _resolve_routed_model(self, requested_model: str, strict_model: bool) -> tuple[str, str]:
         if strict_model or not requested_model:
             return requested_model, ""
         self._active_model_cooldowns()
         req = requested_model.strip().lower()
-        if req in ("strongest", "heavy", "best", "pro", "carbon") and "carbon" in self._model_cooldown_until:
-            target = "neon" if "neon" not in self._model_cooldown_until else "hydrogen"
+        req_base = req.split(":", 1)[0].split()[0] if req else ""
+        if req_base in ("strongest", "heavy", "highest", "best", "pro", "neon") and "neon" in self._model_cooldown_until:
+            target = "carbon:xhigh" if "carbon" not in self._model_cooldown_until else "hydrogen"
             return target, requested_model
-        if req == "neon" and "neon" in self._model_cooldown_until:
-            return "hydrogen", requested_model
+        if req_base == "carbon" and "carbon" in self._model_cooldown_until:
+            target = "neon:xhigh" if "neon" not in self._model_cooldown_until else "hydrogen"
+            return target, requested_model
         return requested_model, ""
 
     def _pick_widest_authorized_mount(self, project_dir: Path, connected_folders: list[str], fallback: str) -> str:
@@ -2758,6 +2772,8 @@ class GeminiDockDaemon:
             need_elastic_scale = False
             scale_max_conc = 0
             stale_only_for_mount = False
+            need_fresh_cross_project = False
+            cross_max_conc = 0
             with self._locked_pool() as pool:
                 if self._reap_dead_leases_unlocked(pool):
                     self._save_pool_unlocked(pool)
@@ -2775,6 +2791,32 @@ class GeminiDockDaemon:
                     effective_mount, preferred_convs, excluded_convs = self._select_candidates(
                         pool, str(rec.project_dir), effective_mount, rec.connected_folders
                     )
+                    if (
+                        preferred_convs
+                        and rec.mode != "plan"
+                        and os.environ.get("GEMINI_DOCK_FRESH_SLOT_ON_CROSS_PROJECT", "1").strip() != "0"
+                        and self._should_auto_prepare_on_empty(rec)
+                    ):
+                        top_entry = pool.get("conversations", {}).get(preferred_convs[0]) or {}
+                        top_turns = int(top_entry.get("turns") or 0)
+                        raw_lp = str(top_entry.get("last_project_dir") or "").strip()
+                        top_last_proj = os.path.realpath(raw_lp) if raw_lp else ""
+                        proj_canon = os.path.realpath(str(rec.project_dir))
+                        if top_turns > 0 and top_last_proj and top_last_proj != proj_canon:
+                            non_stale_mount_cnt = 0
+                            for cid_e, e in pool.get("conversations", {}).items():
+                                if not isinstance(e, dict):
+                                    continue
+                                e_mid = sanitize_machine_id(str(e.get("machine_id") or ""))
+                                if e_mid and self.machine_id and e_mid != self.machine_id:
+                                    continue
+                                e_stale, _sr, _mb = self._slot_stale_info(cid_e, e)
+                                if not e_stale:
+                                    non_stale_mount_cnt += 1
+                            max_conc = max(1, int(os.environ.get("GEMINI_DOCK_MAX_CONCURRENT_SLOTS", DEFAULT_MAX_CONCURRENT_SLOTS)))
+                            if non_stale_mount_cnt < max_conc:
+                                need_fresh_cross_project = True
+                                cross_max_conc = max_conc
                     if not preferred_convs and not rec.allow_folder_menu:
                         now_chk = time.time()
                         has_busy_or_reserved_for_mount = False
@@ -2842,6 +2884,15 @@ class GeminiDockDaemon:
                         "error": f"当前挂载 {effective_mount} 下仅剩超过轮次/备份上限的老化槽位 (stale)，已拒绝继续叠加，请运行 `geminidock prepare-pool --dir {boot_mount} --count 2 --rotate-stale`。",
                         "stale_only": True,
                     }
+            elif need_fresh_cross_project:
+                rec.auto_prepare_attempted = True
+                boot_mount = self._pick_widest_authorized_mount(rec.project_dir, rec.connected_folders, effective_mount)
+                p_ok, p_info = self._prepare_single_slot(boot_mount, min_idle_cap=cross_max_conc)
+                new_cid = str(p_info.get("conv_id") or "")
+                if p_ok and new_cid:
+                    effective_mount = str(p_info.get("mount_dir") or boot_mount)
+                    preferred_convs = [new_cid] + preferred_convs
+                    rec.auto_prepared_slot = True
 
             self._ensure_task_dir_under_mount(rec, effective_mount)
             t_disp_start = time.time()
@@ -2995,6 +3046,7 @@ class GeminiDockDaemon:
                     convs[used_cid] = {
                         "mount_dir": actual_mount,
                         "machine_id": self.machine_id,
+                        "last_project_dir": os.path.realpath(str(rec.project_dir)),
                         "status": "busy",
                         "busy_pid": os.getpid(),
                         "task_id": rec.task_id,
@@ -3363,17 +3415,23 @@ class GeminiDockDaemon:
                 has_content = rec.result_path.is_file() and bool(rec.result_path.read_text(encoding="utf-8", errors="replace").strip())
             except OSError:
                 has_content = False
-            if quiet_sec > 0.0 and not has_content and (now - rec.started_ts) < quiet_sec:
+            if quiet_sec > 0.0 and not has_content and (now - max(rec.started_ts, rec.last_activity_ts)) < quiet_sec:
                 return
             last_seen = max(rec.last_activity_ts, rec.last_result_growth_ts, rec.last_continue_attempt_ts)
             if (now - last_seen) >= idle_continue_sec:
                 if rec.no_progress_continues < MAX_CONTINUE_COUNT and rec.continue_count < MAX_TOTAL_CONTINUE_COUNT:
                     rel_task = os.path.relpath(os.path.realpath(str(rec.task_dir)), os.path.realpath(rec.mount_dir))
                     host_tag = f"[host={self.machine_id}] " if self.machine_id else ""
-                    cont_prompt = (
-                        f"{host_tag}继续按 {rel_task}/brief.md（绝对路径 {rec.brief_path}，项目工作目录 {rec.project_dir}）做完剩下的项，"
-                        f"接着往 {rel_task}/result.md（绝对路径 {rec.result_path}）追加，全部做完最后一行单独写 DONE。"
-                    )
+                    if not has_content:
+                        cont_prompt = (
+                            f"{host_tag}提醒：请把当前分析或实现结果写入 {rel_task}/result.md（绝对路径 {rec.result_path}，项目工作目录 {rec.project_dir}）；"
+                            f"若已完成请在最后一行单独写 DONE，若仍在推进请先写入当前阶段进度。"
+                        )
+                    else:
+                        cont_prompt = (
+                            f"{host_tag}继续按 {rel_task}/brief.md（绝对路径 {rec.brief_path}，项目工作目录 {rec.project_dir}）做完剩下的项，"
+                            f"接着往 {rel_task}/result.md（绝对路径 {rec.result_path}）追加，全部做完最后一行单独写 DONE。"
+                        )
                     c_args = [
                         "continue-conv", "--conv-id", rec.conv_id, "--mount-dir", rec.mount_dir,
                         "--prompt", cont_prompt, "--skip-post-wait",
@@ -3693,6 +3751,26 @@ class GeminiDockDaemon:
             sleep_sec = min(10.0, poll_tick_sec * 2.5) if all_streaming else poll_tick_sec
             self._stop_event.wait(timeout=sleep_sec)
 
+    def _peer_write_scopes_for_repo(self, rec: TaskRecord) -> tuple[list[str], bool]:
+        target_repo = os.path.realpath(str(rec.project_dir))
+        peer_scopes: list[str] = []
+        has_active_peer_writer = False
+        with self._tasks_lock:
+            for t in self._tasks.values():
+                if t.task_id == rec.task_id or t.mode == "plan" or t.cancelled:
+                    continue
+                if os.path.realpath(str(t.project_dir)) != target_repo:
+                    continue
+                is_active = t.status in ("running", "queued", "pending")
+                overlapped = is_active or (t.finished_ts >= rec.started_ts - 2.0)
+                if not overlapped:
+                    continue
+                if is_active:
+                    has_active_peer_writer = True
+                if t.write_scope:
+                    peer_scopes.extend(t.write_scope)
+        return peer_scopes, has_active_peer_writer
+
     def _watch_task(self, rec: TaskRecord) -> None:
         poll_file_sec = max(0.1, float(os.environ.get("GEMINI_DOCK_POLL_FILE_SEC", DEFAULT_POLL_FILE_SEC)))
         extend_step_sec = max(0.1, float(os.environ.get("GEMINI_DOCK_EXTEND_STEP_SEC", os.environ.get("GEMINI_APP_EXTEND_STEP_SECS", DEFAULT_EXTEND_STEP_SEC))))
@@ -3810,13 +3888,32 @@ class GeminiDockDaemon:
                             if rem_delta:
                                 rec.emit({"event": "delta", "text": rem_delta, "liveness": "streaming"})
                             if rec.mode != "plan" and rec.pre_git_status is not None:
-                                rec.changed_files, rec.diff_stat = _git_delivery_diff(rec.project_dir, rec.pre_git_status)
+                                raw_changed, rec.diff_stat = _git_delivery_diff(rec.project_dir, rec.pre_git_status)
+                                peer_scopes, has_active_peer_writer = self._peer_write_scopes_for_repo(rec)
+                                if peer_scopes:
+                                    filtered_changed: list[str] = []
+                                    for p in raw_changed:
+                                        in_own = bool(rec.write_scope) and any(scope_matches_path(p, sc) for sc in rec.write_scope)
+                                        in_peer = any(scope_matches_path(p, ps) for ps in peer_scopes)
+                                        if not in_own and in_peer:
+                                            continue
+                                        filtered_changed.append(p)
+                                    rec.changed_files = filtered_changed
+                                else:
+                                    rec.changed_files = raw_changed
+                            else:
+                                _peer_scopes, has_active_peer_writer = self._peer_write_scopes_for_repo(rec)
                             violations = audit_write_scope(rec.changed_files, rec.write_scope) if rec.write_scope else []
                             if rec.verify_cmd:
-                                v_res = run_host_verify(rec.project_dir, rec.verify_cmd)
-                                rec.verify_ok = bool(v_res.get("ok"))
-                                rec.verify_exit_code = int(v_res.get("exit_code") or 0)
-                                rec.verify_output_tail = str(v_res.get("output_tail") or "")
+                                if has_active_peer_writer:
+                                    rec.verify_ok = None
+                                    rec.verify_exit_code = None
+                                    rec.verify_output_tail = "deferred: concurrent peer writer active on same repo; run host verify after all lanes complete"
+                                else:
+                                    v_res = run_host_verify(rec.project_dir, rec.verify_cmd)
+                                    rec.verify_ok = bool(v_res.get("ok"))
+                                    rec.verify_exit_code = int(v_res.get("exit_code") or 0)
+                                    rec.verify_output_tail = str(v_res.get("output_tail") or "")
                             if violations or (rec.verify_cmd and rec.verify_ok is False):
                                 if rec.repair_turns < rec.max_repair_turns and rec.conv_id:
                                     rec.repair_turns += 1
@@ -3864,7 +3961,7 @@ class GeminiDockDaemon:
                                         slot_turns_val = int(p_ent.get("turns") or 0)
                                         slot_is_stale, _sr, _mb = self._slot_stale_info(rec.conv_id, p_ent)
                             rec.slot_turns = slot_turns_val
-                            rec.followup_recommended = bool(slot_turns_val < 4 and not slot_is_stale)
+                            rec.followup_recommended = bool(slot_turns_val < 3 and not slot_is_stale)
                             self._release_lease(rec.conv_id, rec.task_id, True, "done", rec.no_reserve)
                             if rec.finish(
                                 "done",

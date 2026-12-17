@@ -1,4 +1,4 @@
-# 多机一键安装 / 一键自升级 GeminiDock v3.1.0
+# 多机一键安装 / 一键自升级 GeminiDock v3.2.0
 
 从 **v3.1.0** 起，不再需要给 Agent 发送长段提示词来“找目录 → pull → install → setup-agent → doctor”。直接在终端运行一条原生命令即可：
 
@@ -25,11 +25,11 @@ geminidock upgrade
 ## 方式 B：仍希望发给另一台 Mac 的 Agent 代劳（可选极简提示词）
 
 ```text
-请在这台 Mac 上直接运行以下命令把 GeminiDock 安装或升级到最新 v3.1.0 并自愈历史残留：
+请在这台 Mac 上直接运行以下命令把 GeminiDock 安装或升级到最新 v3.2.0 并自愈历史残留：
 
 1. 若本机已有 `geminidock upgrade` 子命令，直接执行：
    `geminidock upgrade`
 2. 若当前版本还没有 `upgrade` 子命令（或全新安装），直接执行官方一键安装/升级命令：
    `curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash`
-3. 然后运行 `bash ~/.local/share/geminidock/scripts/doctor.sh` 与 `geminidock version --json`，确认输出 `version` 为 `"3.1.0"` 且 `FAIL=0`。若提示检测到升级前启动的 `mcp_server.py` 进程，提醒我重启对应宿主应用；若提示 `MCP 接口未变更，无需重启宿主应用`，则无需重启。
+3. 然后运行 `bash ~/.local/share/geminidock/scripts/doctor.sh` 与 `geminidock version --json`，确认输出 `version` 为 `"3.2.0"` 且 `FAIL=0`。若提示检测到升级前启动的 `mcp_server.py` 进程，提醒我重启对应宿主应用；若提示 `MCP 接口未变更，无需重启宿主应用`，则无需重启。
 ```

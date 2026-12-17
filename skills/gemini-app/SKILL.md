@@ -3,16 +3,16 @@ name: gemini-app
 description: 把代码编写、重构、只读规划、代码审查、联网调研或排查任务派给本机 Gemini 桌面版（Task 模式）在后台并发执行，支持异步 submit/wait/steer/cancel、ACP v1 协议与同对话追问。
 ---
 
-# 用本机 Gemini App 当后台并行子代理（v3.1.0 Clavue-ACP 同级高并发 Fleet + 一键自升级）
+# 用本机 Gemini App 当后台并行子代理（v3.2.0 最高质量工程引擎 + 一键自升级）
 
 当需要把任务分派给本机 `/Applications/Gemini.app` 的 Task 模式处理时，优先使用 **`gemini-app` MCP v2（异步并发 + 自动排队）** 或 **`clavue` 原生 ACP Peer（`gemini-desktop`）**，也可直接调用 `gemini-app-run` CLI。
 
 > **命令式触发原则**：普通对话绝不自动触发 `gemini-app` MCP，仅在用户消息以 `gp:` / `gr:` / `gw:` / `g:` / `g[<model>]:` / `gf:` / `gs:`（或全角 `：` / `/gp ` 等）开头时按对应模式派发；Gemini.app 不可用时如实汇报，不干扰主线。
 
 ## 默认最佳实践（所有项目通用 SOP，详见 `docs/best-practices.md`）
-1. **同仓多路真并发（核心提速引擎）**：复杂任务涉及 ≥2 个独立模块时，**严禁塞进单一巨型任务**！直接用 `submit(dir=..., lanes=[...], isolation="cow"|"shared", max_concurrency=6)` 跑 DAG 波次并发，或并发调用 `submit(..., write_scope=[...])`（互不重叠的 `write_scope` 同仓真并发，槽满自动弹性扩槽至 6 并发）。
-2. **宿主机 `verify_cmd` + 自动修复闭环**：可写任务传入 `verify_cmd` 与 `max_repair_turns=2`，`geminidockd` 自动挂载完整 Node/nvm/Go/Homebrew PATH 跑验证，失败或越界 `write_scope` 时自动同会话修到绿。
-3. **零感知热身与顶层父目录暖槽**：只连顶层工作目录（`geminidock connect-folder --dir ~/dev`）并预建 3–4 个暖槽；`v3.0.0` 支持零槽位自动建槽、弹性扩槽、多信号工作区保活（锁屏写文件也不误杀）与空闲静默轮换老化槽。**禁止要求用户为单个子项目手工新建零散会话。**
+1. **质量优先 + 黄金闭环（不盲目拆碎）**：复杂需求优先 **「`gp:` 深度规划定接口契约 → `g:` 完整上下文高质量实现（默认 `strongest` / **Neon xhigh**）→ 宿主机全套测试验收 → `gf:` 精准修复」**；强耦合功能保持**单路完整上下文**一次写深写全，仅接口定稿、严格正交的模块才拆 2–4 路并发（优先 `isolation="cow"` 或严格互不重叠 `write_scope`）。
+2. **宿主机 `verify_cmd` + 自动修复闭环**：单路可写任务传入 `verify_cmd` 与 `max_repair_turns=2`，`geminidockd` 自动挂载完整 Node/nvm/Go/Homebrew PATH 跑验证，失败或越界 `write_scope` 时自动同会话修到绿；`shared` 并发自动排除队友文件且不抢跑全仓验收。
+3. **洁净上下文 & 顶层父目录暖槽**：只连顶层工作目录（`geminidock connect-folder --dir ~/dev`）并预建 3–4 个暖槽；`v3.2.0` 支持跨项目自动优先全新洁净槽（`last_project_dir` 亲和 + 6 轮轮换）、180s 智能空结果提醒、多信号工作区保活与空闲静默轮换老化槽。**禁止要求用户为单个子项目手工新建零散会话。**
 4. **联网深度调研（`gw:` / `task_type="research"`）**：激活 Gemini.app 原生 `google:search` / `google:browse` 查最新一手官方文档并返回真实来源 URL。
 5. **坏槽自愈 & 一键升级**：遇残留异常先 `release_slot(conv_id="all_failed")`；多 Mac 同账号按 `machine_id` 隔离；Clavue worktree 禁放 `/tmp`；本机升级直接运行 `geminidock upgrade`（新机一行安装：`curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash`）。
 

@@ -36,7 +36,7 @@ def _read_version() -> str:
                 return v
     except OSError:
         pass
-    return "3.1.0"
+    return "3.2.0"
 
 
 ACP_PROTOCOL_VERSION = 1
@@ -199,7 +199,7 @@ class ACPServer:
                 "currentValue": sess.model or "auto",
                 "options": [
                     {"value": "", "name": "Keep Current / Auto ([重]/[方案] -> Strongest)"},
-                    {"value": "strongest", "name": "Strongest (Carbon / Neon)"},
+                    {"value": "strongest", "name": "Strongest (Neon xhigh / Carbon)"},
                     {"value": "carbon", "name": "Carbon"},
                     {"value": "neon", "name": "Neon"},
                     {"value": "hydrogen", "name": "Hydrogen"},
@@ -514,7 +514,7 @@ class ACPServer:
             constraints.append("允许修改范围（writeScope）：" + ", ".join(str(x) for x in merged_meta["writeScope"]))
         constraints.append(
             "重要交接要求：无论题目是否要求不调用工具，都必须将最终回复内容写入本任务目录的 result.md"
-            "（只写最终回复正文，不加额外套话），并在最后一行单独写 DONE。"
+            "，全部完成后在最后一行单独写 DONE。"
         )
 
         timeout_min = sess.timeout_min

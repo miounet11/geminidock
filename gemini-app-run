@@ -95,10 +95,10 @@ MAX_REDISPATCH_NEW_CONV = 1
 # 依据: Issue #10 — pool_all_busy 时限制最大重试次数与退避间隔，避免高频狂点侧边栏
 DEFAULT_MAX_POOL_BUSY_RETRIES = 3
 DEFAULT_POOL_BUSY_RETRY_WAIT_SECS = 10.0
-# 依据: Issue #4 — 开场 result.md 尚未生成或为空时给予 600s 思考静默窗口，避免 AX 漏报 in_progress 在 30s 误发续跑打断思考
-DEFAULT_EMPTY_RESULT_QUIET_SEC = 600.0
-# 依据: Issue #5 — 单会话轮次超上限后上下文膨胀变慢，与 geminidockd 默认上限保持一致
-DEFAULT_MAX_SLOT_TURNS = 8
+# 依据: Issue #4 — 开场 result.md 尚未生成或为空时给予 180s 思考静默窗口，避免 AX 漏报 in_progress 在 30s 误发续跑打断思考
+DEFAULT_EMPTY_RESULT_QUIET_SEC = 180.0
+# 依据: Issue #5 — 单会话轮次超 6 轮后跨任务上下文污染加重，与 geminidockd 默认上限保持一致
+DEFAULT_MAX_SLOT_TURNS = 6
 # 依据: Issue #5 — 单槽备份体积超 200MB 视为老化槽，与 geminidockd 保持一致
 DEFAULT_MAX_SLOT_BACKUP_MB = 200.0
 
@@ -4309,7 +4309,7 @@ def _read_installed_version(install_dir: Path | None = None) -> str:
                     return v
         except OSError:
             pass
-    return "3.1.0"
+    return "3.2.0"
 
 
 def _read_install_meta(install_dir: Path) -> dict:

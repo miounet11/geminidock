@@ -2,6 +2,19 @@
 
 本项目所有重要变更均记录于此。
 
+## [3.2.0] - 2026-12-17
+
+### 最高质量工程引擎（默认 Neon xhigh 编码 / 并发防互删 / 跨项目洁净新槽）
+- **编码与规划统一默认最强模型 `strongest`（Neon xhigh 优先）**：`ax_helper.swift` 新增 `parseModelAndEffort` 与思考等级评分（步数上限扩至 `24`），`strongest` 优先选中 `Neon xhigh` / `Neon 超高` / `Neon 高` / `Neon`（支持空格与冒号后缀，如 `Neon xhigh` / `neon:xhigh` / `neon:medium`）；`detect_brief_model_request` 在 `mode="default"` 下默认返回 `strongest`，限额冷却自动路由至 `carbon:xhigh`。
+- **修复 `shared` 并发 `write_scope` 互删代码与抢跑 `verify_cmd`**：
+  - `geminidockd._git_status_snapshot` 改用 `git status --porcelain -uall` 展开未跟踪目录文件；
+  - 新增 `_peer_write_scopes_for_repo`，自动从 `changed_files` 中排除同仓并发队友 `write_scope` 内文件，并在仍有活跃同仓写队友时自动延迟全仓 `verify_cmd`，杜绝误判越界与触发相互回滚；
+  - `fleet_engine.py` 移除 `cow` 模式下无改动时的盲目文件回写，改为基于真实前后快照 `_snapshot_dir_meta` / `_diff_dir_meta` 精准回落，并支持 `fleet` 顶层集成 `post_verify_cmd`。
+- **消除跨项目上下文污染**：`conv_pool.json` 记录 `last_project_dir` 亲和性（`turns==0` 优先 > 同项目 > 跨项目），`DEFAULT_MAX_SLOT_TURNS` 收紧至 `6`，跨项目可写任务在槽位未满时自动启用全新 `turns=0` 槽位。
+- **净化任务分类与高质量 Prompt 协议**：收紧 `_detect_task_type` 对 `research` 的触发条件防止普通 `gp:` 误判联网；移除 `implement` 协议中诱导敷衍的「坚持最小改动」，替换为完整生产级实现要求；过滤 `.tmp-*` / `.bak` 噪音文件并消除 `acp_server.py` 与 `geminidockd.py` 的提示词冲突。
+- **180s 智能空结果提醒 & 泄漏守护进程清理**：`DEFAULT_EMPTY_RESULT_QUIET_SEC` 调整为 `180s` 且结合 `last_activity_ts` 动态保护，超时后发送温和 `result.md` 落盘提醒；`install.sh` 尊重 `GEMINI_APP_RUN_USE_DAEMON=0` 并自动清理已失效临时 `--state-dir` 的泄漏守护进程。
+- **质量优先全局规则重构**：更新 `templates/command-rules.md` / `SKILL.md` / `AGENTS-snippet.md`，取消“≥2 文件强拆多路”的硬性规定，回归「`gp:` 定契约 → `g:` 完整上下文高质量实现 → 宿主机集成验收 → `gf:` 修复」黄金闭环；`mcp_server.py` 保持不变，v3.1.0 机器跑 `geminidock upgrade` 可**零重启热升级**。
+
 ## [3.1.0] - 2026-12-16
 
 ### 真·一条命令安装、内置 `geminidock upgrade` 自升级与历史残留自愈

@@ -198,6 +198,32 @@ def run_host_verify(cwd: Path, verify_cmd: str, timeout_sec: float = 180.0) -> d
         }
 
 
+def _snapshot_dir_meta(root: Path) -> dict[str, tuple[int, int]]:
+    snap: dict[str, tuple[int, int]] = {}
+    skip_dirs = {".git", ".gemini-task", ".geminidock-tasks", ".geminidock-workspaces", "node_modules"}
+    if not root.is_dir():
+        return snap
+    for r, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        rp = Path(r)
+        for fn in files:
+            fp = rp / fn
+            try:
+                st = fp.lstat()
+                rel = str(fp.relative_to(root)).replace("\\", "/")
+                snap[rel] = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
+    return snap
+
+
+def _diff_dir_meta(root: Path, before: dict[str, tuple[int, int]]) -> list[str]:
+    after = _snapshot_dir_meta(root)
+    changed = [p for p, meta in after.items() if before.get(p) != meta]
+    changed.extend(p for p in before if p not in after)
+    return sorted(set(changed))
+
+
 def create_cow_workspace(repo_dir: Path, mount_dir: Path, fleet_id: str, lane_id: str) -> tuple[Path, str]:
     """Create an APFS CoW clone of repo_dir under mount_dir/.geminidock-workspaces/."""
     mount_canon = Path(os.path.realpath(str(mount_dir)))
@@ -389,6 +415,7 @@ class FleetRecord:
         waves: dict[str, int],
         lanes: list[dict[str, Any]],
         state_file: Path,
+        post_verify_cmd: str = "",
     ):
         self.fleet_id = fleet_id
         self.repo_dir = repo_dir
@@ -398,6 +425,7 @@ class FleetRecord:
         self.waves = waves
         self.lanes = lanes
         self.state_file = state_file
+        self.post_verify_cmd = post_verify_cmd
 
         self.started_ts = time.time()
         self.finished_ts = 0.0
@@ -406,6 +434,9 @@ class FleetRecord:
         self.peak_concurrency = 0
         self.active_lane_tasks: dict[str, str] = {}
         self.lane_reports: dict[str, dict[str, Any]] = {}
+        self.post_verify_ok: bool | None = None
+        self.post_verify_exit_code: int | None = None
+        self.post_verify_output_tail: str = ""
         self._cond = threading.Condition()
 
     def to_report_dict(self) -> dict[str, Any]:
@@ -414,7 +445,8 @@ class FleetRecord:
         passed = sum(1 for r in ordered if r.get("status") in ("passed", "repaired"))
         failed = sum(1 for r in ordered if r.get("status") not in ("passed", "repaired", "skipped", "running", "pending"))
         wall_sec = round((self.finished_ts or time.time()) - self.started_ts, 2)
-        all_passed = bool(done and not self.cancelled and len(ordered) == len(self.lanes) and passed == len(self.lanes))
+        verify_passed = (self.post_verify_ok is not False)
+        all_passed = bool(done and not self.cancelled and len(ordered) == len(self.lanes) and passed == len(self.lanes) and verify_passed)
         summary_lines = [
             f"Fleet {self.fleet_id}: status={self.status}, passed={passed}/{len(self.lanes)}, wall={wall_sec}s, peak_conc={self.peak_concurrency}"
         ]
@@ -437,6 +469,9 @@ class FleetRecord:
             "all_passed": all_passed,
             "wall_sec": wall_sec,
             "peak_concurrency": self.peak_concurrency,
+            "post_verify_ok": self.post_verify_ok,
+            "post_verify_exit_code": self.post_verify_exit_code,
+            "post_verify_output_tail": self.post_verify_output_tail,
             "lanes": ordered,
             "result": "\n".join(summary_lines),
         }
@@ -480,6 +515,7 @@ class FleetOrchestrator:
         isolation = str(spec.get("isolation") or "shared").strip().lower()
         max_conc = max(1, min(16, int(spec.get("max_concurrency") or spec.get("maxConcurrency") or 6)))
 
+        post_verify_cmd = str(spec.get("post_verify_cmd") or spec.get("verify_cmd") or spec.get("verifyCmd") or "").strip()
         fleet_id = f"fleet_{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         state_file = self.daemon.tasks_dir / f"{fleet_id}-fleet.json"
         rec = FleetRecord(
@@ -491,6 +527,7 @@ class FleetOrchestrator:
             waves=waves,
             lanes=lanes,
             state_file=state_file,
+            post_verify_cmd=post_verify_cmd,
         )
         with self._lock:
             self._fleets[fleet_id] = rec
@@ -535,10 +572,12 @@ class FleetOrchestrator:
                 rec.peak_concurrency = active_counter[0]
 
         cow_dir: Path | None = None
+        cow_before: dict[str, tuple[int, int]] | None = None
         try:
             lane_dir = rec.repo_dir
             if rec.isolation == "cow" and not lane["read_only"]:
                 cow_dir, _backend = create_cow_workspace(rec.repo_dir, Path(rec.mount_dir), rec.fleet_id, lid)
+                cow_before = _snapshot_dir_meta(cow_dir)
                 lane_dir = cow_dir
 
             sub_params: dict[str, Any] = {
@@ -591,12 +630,9 @@ class FleetOrchestrator:
 
             changed_files = list(w_res.get("changed_files") or [])
             scope_violations = list(w_res.get("scope_violations") or [])
-            if cow_dir is not None and not changed_files and lane["write_scope"]:
-                for sc in lane["write_scope"]:
-                    cand = cow_dir / sc
-                    if cand.exists() or cand.is_symlink():
-                        changed_files.append(sc)
-            if cow_dir is not None and w_res.get("status") == "done" and not scope_violations and (w_res.get("verify_ok") is not False):
+            if cow_dir is not None and not changed_files and cow_before is not None:
+                changed_files = _diff_dir_meta(cow_dir, cow_before)
+            if cow_dir is not None and changed_files and w_res.get("status") == "done" and not scope_violations and (w_res.get("verify_ok") is not False):
                 with self._land_lock:
                     landed, cow_viols = land_cow_workspace(cow_dir, rec.repo_dir, lane["write_scope"], changed_files)
                 changed_files = landed
@@ -667,11 +703,17 @@ class FleetOrchestrator:
                             rec.lane_reports[lane["id"]] = rep
                             self._save_fleet(rec)
                             rec._cond.notify_all()
+            all_lanes_ok = (not rec.cancelled) and all((rec.lane_reports.get(l["id"]) or {}).get("status") in ("passed", "repaired") for l in rec.lanes)
+            if all_lanes_ok and rec.post_verify_cmd:
+                pv = run_host_verify(rec.repo_dir, rec.post_verify_cmd)
+                rec.post_verify_ok = bool(pv.get("ok"))
+                rec.post_verify_exit_code = int(pv.get("exit_code") or 0)
+                rec.post_verify_output_tail = str(pv.get("output_tail") or "")
             with rec._cond:
                 if rec.cancelled:
                     rec.status = "cancelled"
                 else:
-                    all_ok = all((rec.lane_reports.get(l["id"]) or {}).get("status") in ("passed", "repaired") for l in rec.lanes)
+                    all_ok = all((rec.lane_reports.get(l["id"]) or {}).get("status") in ("passed", "repaired") for l in rec.lanes) and (rec.post_verify_ok is not False)
                     rec.status = "done" if all_ok else "failed"
                 rec.finished_ts = time.time()
                 self._save_fleet(rec)

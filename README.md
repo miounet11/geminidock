@@ -16,6 +16,15 @@
 
 ---
 
+## v3.2.0 最高质量工程引擎（默认 Neon xhigh 编码 / 并发防互删 / 跨项目洁净新槽）
+
+- **全任务默认最强模型（`strongest` -> **Neon xhigh** 优先）**：修复 `g:` / `implement` 此前静默使用低档位或 `Carbon` 排在 `Neon` 之前的问题；`ax_helper.swift` 现已完整识别并优先选中 `Neon xhigh` / `Neon 超高` / `Neon 高` / `Neon` 最高思考等级（限额冷却自动路由 Carbon 最高档）；去掉“坚持最小改动”与错误 `research` 分类，要求完整高质量实现，严禁留 TODO/占位/空壳。
+- **彻底修复 `shared` 并发互删与抢跑验收**：`audit_write_scope` 自动排除同仓并发队友的 `write_scope`（不再把队友文件当越界并触发自动回滚），有并发写队友在跑时自动延后全仓 `verify_cmd`，`git status --porcelain -uall` 精确追踪未跟踪新文件；`cow` 隔离通过真实快照 diff 回落，绝不覆盖未改动文件，并支持 `fleet` 波次结束后统一 `post_verify_cmd`。
+- **跨项目洁净新槽 & 质量优先规则**：记录 `last_project_dir` 亲和性、收紧 `max_turns=6`，跨项目写任务自动优先启用全新 `turns=0` 槽位；全局规则改为「`gp:` 定契约 → `g:` 完整上下文高质量实现 → 宿主机集成验收 → `gf:` 修复」黄金闭环，禁止把高耦合任务强行切碎。
+- **180s 智能空结果提醒 & 零泄漏升级**：空 `result.md` 窗口调整为 180s 并带温和落盘提醒，解决 600s 假死；修复测试泄漏守护进程并在 `install.sh` 自动清理；v3.1.0 机器跑 `geminidock upgrade` 即可**免重启宿主热升级生效**。
+
+---
+
 ## v3.1.0 真·一条命令安装 / 内置 `geminidock upgrade` 自升级 + 历史残留自愈
 
 - **远程一行安装（新机/旧机直接切换，无需提示词）**：

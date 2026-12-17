@@ -2,7 +2,7 @@
 
 [← 返回中文 README](../README.md) | [多机升级提示词](multi-mac-prompt.md)
 
-GeminiDock 从 **v3.0.0** 起全面对齐 `clavuecli` ACP 多路编排能力，并在 **v3.1.0** 加入原生一行安装（`curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash`）与内置 `geminidock upgrade` 自升级。只需在每台 Mac 跑一次安装，以后日常直接运行 `geminidock upgrade` 即可保持本机所有项目与全部宿主配置处于最新最佳实践：
+GeminiDock 从 **v3.0.0–v3.2.0** 起兼具 Clavue-ACP 多路编排速度与 **Neon xhigh 最强模型质量优先引擎**：支持全任务默认 `strongest`（**Neon xhigh** / 最高思考等级优先）、跨项目自动洁净新槽、`shared` 并发队友边界隔离、原生 DAG `lanes` + APFS CoW 隔离（`<mount>/.geminidock-workspaces/`）、宿主机 `verify_cmd` 自动修复闭环与内置 `geminidock upgrade` 自升级。只需在每台 Mac 跑一次安装，以后日常直接运行 `geminidock upgrade` 即可保持本机所有项目与全部宿主配置处于最新最佳实践：
 
 1. **全局规则层**（[templates/command-rules.md](../templates/command-rules.md)）：`setup-agent.sh` 自动注入 Antigravity、Codex、Claude Code、Cursor、Clavue、Grok Build 的全局规则文件。
 2. **全局 Skill 层**（[skills/gemini-app/SKILL.md](../skills/gemini-app/SKILL.md)）：写入 `~/.agents/skills/gemini-app/` 等宿主目录（避开 `~/.gemini/config/skills/` 防套娃）。
