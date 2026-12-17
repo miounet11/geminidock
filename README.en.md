@@ -31,8 +31,10 @@ Turn the native macOS **`/Applications/Gemini.app` (Task Mode)** into a zero-pop
 # One-command remote install or legacy repair (Apple Silicon + macOS 15+, auto-wires all detected host agents)
 curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash
 
-# All future upgrades on any Mac:
+# All future upgrades on any Mac (includes automatic clean-upgrade hygiene):
 geminidock upgrade
+# Standalone one-click cleanup & slot/model optimization anytime:
+geminidock clean [--dry-run] [--deep] [--no-optimize]
 # Check for updates without modifying anything:
 geminidock upgrade --check
 ```
@@ -57,7 +59,7 @@ geminidock prepare-pool --dir ~/dev --count 3
 bash ~/.local/share/geminidock/scripts/doctor.sh
 ```
 
-In v3.2.0+, `g:` coding tasks default to `strongest` (**Neon xhigh**-first with thinking-level scoring and cooldown fallback to Carbon), cross-project coding tasks prefer pristine `turns=0` slots, `shared` concurrent `write_scope` never reverts teammate edits, and `geminidock upgrade` handles source sync, native `swiftc` compilation (skipped automatically when `ax_helper.swift` is unchanged to preserve macOS TCC trust), legacy state repair, `setup-agent.sh --agent all`, failed-slot cleanup, and `doctor.sh`. It only asks you to restart host apps when `mcp_server.py` actually changed.
+In v3.3.0+, `g:` coding tasks default to `strongest` (**Neon xhigh**-first with thinking-level scoring and cooldown fallback to Carbon), cross-project coding tasks prefer pristine `turns=0` slots, `shared` concurrent `write_scope` never reverts teammate edits, and `geminidock upgrade` / `geminidock clean` automatically eliminate historical pollution (stale/failed/legacy-unscoped/nested slots, orphan `.geminidock-workspaces`, stale metrics, misplaced skills/rules, duplicate shell RC PATH lines), safely optimize an idle unlocked Gemini.app back to `strongest` (`Neon xhigh`), replenish fresh `turns=0` warm slots, and run `doctor.sh`. It only asks you to restart host apps when `mcp_server.py` actually changed (naming the exact host `.app`).
 
 ---
 

@@ -35,6 +35,7 @@ import sys
 import time
 
 from pathlib import Path
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -4248,7 +4249,8 @@ def cmd_wait(args) -> int:
 
 
 def cmd_gc(args) -> int:
-    keep_days = max(0.0, float(getattr(args, "keep_days", 7.0)))
+    raw_kd = getattr(args, "keep_days", None)
+    keep_days = 7.0 if raw_kd is None else max(0.0, float(raw_kd))
     target_dir = (getattr(args, "dir", None) or "").strip()
     dry_run = bool(getattr(args, "dry_run", False))
     if _use_daemon():
@@ -4285,6 +4287,649 @@ def cmd_gc(args) -> int:
     return 0
 
 
+def _resolve_process_parent_app(pid_map: dict[str, tuple[str, str]], ppid: str) -> str:
+    cur = str(ppid or "").strip()
+    apps: list[str] = []
+    agents: list[str] = []
+    visited: set[str] = set()
+    for _ in range(8):
+        if not cur or cur in ("0", "1") or cur in visited or cur not in pid_map:
+            break
+        visited.add(cur)
+        next_ppid, cmd = pid_map[cur]
+        m = re.search(r"/([^/]+\.app)/", cmd)
+        if m:
+            app_name = m.group(1)
+            if app_name not in apps:
+                apps.append(app_name)
+        else:
+            head = os.path.basename((cmd.split() or [""])[0])
+            if head in ("agy", "codex", "claude", "grok-agents", "clavue", "clavue-go") and head not in agents:
+                agents.append(head)
+        cur = next_ppid
+    if agents and apps:
+        return f"{agents[0]} ({apps[0]})"
+    if apps:
+        return apps[0]
+    if agents:
+        return agents[0]
+    return ""
+
+
+def _find_stale_mcp_processes(mcp_path: Path) -> list[dict[str, str]]:
+    if not mcp_path.is_file():
+        return []
+    try:
+        mtime = mcp_path.stat().st_mtime
+        p = subprocess.run(["ps", "-eo", "pid=,ppid=,lstart=,args="], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return []
+    if p.returncode != 0:
+        return []
+    pid_map: dict[str, tuple[str, str]] = {}
+    rows: list[tuple[str, str, str, str]] = []
+    for ln in p.stdout.splitlines():
+        parts = ln.strip().split(None, 7)
+        if len(parts) < 8:
+            continue
+        pid, ppid = parts[0], parts[1]
+        lstart_str = " ".join(parts[2:7])
+        args_str = parts[7]
+        pid_map[pid] = (ppid, args_str)
+        rows.append((pid, ppid, lstart_str, args_str))
+
+    stale: list[dict[str, str]] = []
+    mcp_str = str(mcp_path)
+    for pid, ppid, lstart_str, args_str in rows:
+        if mcp_str not in args_str:
+            continue
+        try:
+            dt = datetime.datetime.strptime(lstart_str, "%a %b %d %H:%M:%S %Y")
+            if dt.timestamp() < mtime - 2.0:
+                stale.append({
+                    "pid": pid,
+                    "ppid": ppid,
+                    "host_app": _resolve_process_parent_app(pid_map, ppid) or "unknown",
+                })
+        except Exception:
+            pass
+    return stale
+
+
+def _reap_leaked_and_orphan_processes(state_dir: Path, install_dir: Path, dry_run: bool) -> dict[str, Any]:
+    reaped_pids: list[int] = []
+    if os.environ.get("GEMINI_APP_RUN_SKIP_PROCESS_REAP") == "1":
+        return {"reaped_pids": reaped_pids}
+    try:
+        p = subprocess.run(["ps", "-eo", "pid=,ppid=,args="], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return {"reaped_pids": reaped_pids}
+    if p.returncode != 0:
+        return {"reaped_pids": reaped_pids}
+
+    rows: list[tuple[int, int, str]] = []
+    leaked_daemon_pids: set[int] = set()
+    state_canon = os.path.realpath(str(state_dir))
+    for ln in p.stdout.splitlines():
+        parts = ln.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        args_str = parts[2]
+        if pid == os.getpid():
+            continue
+        rows.append((pid, ppid, args_str))
+        if "geminidockd.py" in args_str:
+            m = re.search(r"--state-dir\s+(\S+)", args_str)
+            if m:
+                sd = m.group(1)
+                if not os.path.isdir(sd) and os.path.realpath(sd) != state_canon:
+                    leaked_daemon_pids.add(pid)
+
+    helper_prefix = f"{install_dir}/gemini-ax-helper serve"
+    mcp_prefix = f"{install_dir}/mcp_server.py"
+    for pid, ppid, args_str in rows:
+        kill_it = False
+        if pid in leaked_daemon_pids:
+            kill_it = True
+        elif "gemini-ax-helper serve" in args_str and (
+            ppid in leaked_daemon_pids
+            or (ppid == 1 and not os.path.exists((args_str.split() or [""])[0]))
+            or (ppid == 1 and helper_prefix in args_str)
+        ):
+            kill_it = True
+        elif ppid == 1 and mcp_prefix in args_str:
+            kill_it = True
+        if kill_it:
+            reaped_pids.append(pid)
+            if not dry_run:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+    return {"reaped_pids": reaped_pids}
+
+
+def _dedupe_shell_rc_files(home: Path, dry_run: bool) -> list[dict[str, Any]]:
+    updates: list[dict[str, Any]] = []
+    for name in (".zshrc", ".bashrc", ".bash_profile", ".zprofile"):
+        rc_path = home / name
+        if not rc_path.is_file():
+            continue
+        try:
+            raw = rc_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lines = raw.splitlines(keepends=True)
+        new_lines: list[str] = []
+        seen_local_bin_path = False
+        seen_shortcuts = False
+        removed_cnt = 0
+        migrated_kit = 0
+        for ln in lines:
+            stripped = ln.strip()
+            if "gemini-app-kit/scripts/shell-shortcuts.sh" in stripped:
+                ln = ln.replace("gemini-app-kit/scripts/shell-shortcuts.sh", "geminidock/scripts/shell-shortcuts.sh")
+                stripped = ln.strip()
+                migrated_kit += 1
+
+            is_path_export = (
+                (".local/bin" in stripped)
+                and (stripped.startswith("export PATH=") or stripped.startswith("fish_add_path "))
+            )
+            is_shortcuts_line = "geminidock/scripts/shell-shortcuts.sh" in stripped
+            is_gd_comment = stripped in ("# GeminiDock", "# GeminiDock shell shortcuts")
+
+            if is_path_export:
+                if seen_local_bin_path:
+                    removed_cnt += 1
+                    if new_lines and new_lines[-1].strip() == "# GeminiDock":
+                        new_lines.pop()
+                    continue
+                seen_local_bin_path = True
+            elif is_shortcuts_line:
+                if seen_shortcuts:
+                    removed_cnt += 1
+                    if new_lines and new_lines[-1].strip() == "# GeminiDock shell shortcuts":
+                        new_lines.pop()
+                    continue
+                seen_shortcuts = True
+            elif is_gd_comment and new_lines and new_lines[-1].strip() == stripped:
+                removed_cnt += 1
+                continue
+
+            new_lines.append(ln)
+
+        new_text = "".join(new_lines)
+        if new_text != raw:
+            updates.append({"file": str(rc_path), "removed_duplicates": removed_cnt, "migrated_kit": migrated_kit})
+            if not dry_run:
+                try:
+                    rc_path.write_text(new_text, encoding="utf-8")
+                except OSError:
+                    pass
+    return updates
+
+
+def _clean_stray_rule_files(home: Path, dry_run: bool) -> list[str]:
+    cleaned: list[str] = []
+    block_re = re.compile(r"(?ms)<!--\s*GEMINIDOCK_COMMANDS_BEGIN.*?<!--\s*GEMINIDOCK_COMMANDS_END\s*-->\s*")
+    legacy_re = re.compile(
+        r"(?ms)^## 使用 Gemini App 当后台并行子代理[^\n]*\n(?:(?!^##\s)(?!<!--\s*GEMINIDOCK_COMMANDS_BEGIN).*\n?)*"
+    )
+    stray_paths = (
+        home / ".gemini" / "GEMINI.md",
+        home / ".claude" / "CLAUDE.md",
+        home / ".cursorrules",
+        home / ".grok" / "GROK.md",
+    )
+    for p in stray_paths:
+        if not p.is_file():
+            continue
+        try:
+            raw = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        updated = block_re.sub("", raw)
+        updated = legacy_re.sub("", updated)
+        if updated != raw:
+            updated = re.sub(r"\n{3,}", "\n\n", updated).strip()
+            final_text = (updated + "\n") if updated else ""
+            cleaned.append(str(p))
+            if not dry_run:
+                try:
+                    p.write_text(final_text, encoding="utf-8")
+                except OSError:
+                    pass
+    return cleaned
+
+
+def _clean_host_artifacts(
+    install_dir: Path,
+    dry_run: bool,
+    deep: bool,
+    upgrade_mode: bool,
+    no_agents: bool,
+) -> dict[str, Any]:
+    home = Path.home()
+    now = time.time()
+    removed_paths: list[str] = []
+    warnings: list[str] = []
+
+    # 1. Remove misplaced ~/.gemini/config/skills/gemini-app (self-loop trap)
+    legacy_skill = home / ".gemini" / "config" / "skills" / "gemini-app"
+    if legacy_skill.exists() or legacy_skill.is_symlink():
+        removed_paths.append(str(legacy_skill))
+        if not dry_run:
+            shutil.rmtree(legacy_skill, ignore_errors=True)
+            if legacy_skill.is_symlink():
+                legacy_skill.unlink(missing_ok=True)
+
+    # 2. Clean install_dir __pycache__, *.pyc, *.tmp, and old .git.legacy.bak.*
+    if install_dir.is_dir():
+        pycache_dir = install_dir / "__pycache__"
+        if pycache_dir.is_dir():
+            removed_paths.append(str(pycache_dir))
+            if not dry_run:
+                shutil.rmtree(pycache_dir, ignore_errors=True)
+        for item in sorted(install_dir.iterdir()):
+            nm = item.name
+            if nm.endswith((".pyc", ".tmp")) or nm.startswith(".gemini-ax-helper.tmp."):
+                removed_paths.append(str(item))
+                if not dry_run:
+                    try:
+                        if item.is_dir() and not item.is_symlink():
+                            shutil.rmtree(item, ignore_errors=True)
+                        else:
+                            item.unlink()
+                    except OSError:
+                        pass
+            elif nm.startswith(".git.legacy.bak.") and item.is_dir():
+                try:
+                    age_sec = now - item.stat().st_mtime
+                except OSError:
+                    age_sec = 0.0
+                if deep or age_sec >= 14 * 86400.0:
+                    removed_paths.append(str(item))
+                    if not dry_run:
+                        shutil.rmtree(item, ignore_errors=True)
+
+    # 3. Clean broken or legacy gemini-app-kit symlinks in ~/.local/bin
+    bin_dir = home / ".local" / "bin"
+    if bin_dir.is_dir():
+        for link in sorted(bin_dir.iterdir()):
+            if not link.is_symlink():
+                continue
+            try:
+                target = os.readlink(link)
+            except OSError:
+                continue
+            if "gemini-app-kit" in target or (
+                link.name in ("geminidock", "gemini-app-run", "geminidock-acp", "geminidockd")
+                and not link.exists()
+            ):
+                removed_paths.append(str(link))
+                if not dry_run:
+                    link.unlink(missing_ok=True)
+
+    # 4. Handle legacy ~/.local/share/gemini-app-kit directory
+    legacy_kit_dir = home / ".local" / "share" / "gemini-app-kit"
+    if legacy_kit_dir.is_dir() and legacy_kit_dir.resolve() != install_dir.resolve():
+        if deep:
+            removed_paths.append(str(legacy_kit_dir))
+            if not dry_run:
+                shutil.rmtree(legacy_kit_dir, ignore_errors=True)
+        else:
+            warnings.append("检测到旧版 ~/.local/share/gemini-app-kit，运行 `geminidock clean --deep` 可一键移除")
+
+    # 5. Clean GeminiDock-owned .bak files (strict whitelist only)
+    bak_whitelist = (
+        home / ".gemini" / "config" / "mcp_config.json.bak",
+        home / ".gemini" / "config" / "AGENTS.md.bak",
+        home / ".codex" / "config.toml.bak",
+        home / ".codex" / "AGENTS.md.bak",
+        home / ".claude" / "rules" / "geminidock-commands.md.bak",
+        home / ".cursor" / "mcp.json.bak",
+        home / ".cursor" / "rules" / "geminidock-commands.mdc.bak",
+        home / ".clavue" / "mcp.json.bak",
+        home / ".clavue" / "CLAUDE.md.bak",
+        home / ".grok" / "rules" / "geminidock-commands.md.bak",
+    )
+    removed_bak_files: list[str] = []
+    for bf in bak_whitelist:
+        if not bf.is_file():
+            continue
+        try:
+            age_sec = now - bf.stat().st_mtime
+        except OSError:
+            age_sec = 0.0
+        if deep or age_sec >= 7 * 86400.0:
+            removed_bak_files.append(str(bf))
+            if not dry_run:
+                try:
+                    bf.unlink()
+                except OSError:
+                    pass
+
+    # 6. Deduplicate shell rc PATH / shortcuts lines & clean stray rule files
+    rc_updates = _dedupe_shell_rc_files(home, dry_run=dry_run)
+    stray_rules_cleaned = _clean_stray_rule_files(home, dry_run=dry_run)
+
+    # 7. Idempotently sync/dedupe host agent configs when invoked standalone (outside upgrade)
+    agents_synced = False
+    setup_script = install_dir / "scripts" / "setup-agent.sh"
+    if not upgrade_mode and not no_agents and not dry_run and setup_script.is_file():
+        probe_files = (
+            home / ".gemini" / "config" / "mcp_config.json",
+            home / ".codex" / "config.toml",
+            home / ".cursor" / "mcp.json",
+            home / ".clavue" / "mcp.json",
+            home / ".claude" / "rules" / "geminidock-commands.md",
+            home / ".grok" / "rules" / "geminidock-commands.md",
+        )
+        has_any_host = False
+        for pf in probe_files:
+            if pf.is_file():
+                try:
+                    txt = pf.read_text(encoding="utf-8", errors="ignore")
+                    if "gemini-app" in txt or "GEMINIDOCK_COMMANDS_BEGIN" in txt:
+                        has_any_host = True
+                        break
+                except OSError:
+                    pass
+        if has_any_host:
+            proc = subprocess.run(
+                ["bash", str(setup_script), "--agent", "all", "--allow-none", "--prefix", str(install_dir)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            agents_synced = proc.returncode == 0
+            if not agents_synced:
+                warnings.append(f"setup-agent.sh 同步失败 (rc={proc.returncode})")
+
+    return {
+        "removed_paths": removed_paths,
+        "removed_bak_files": removed_bak_files,
+        "rc_updates": rc_updates,
+        "stray_rules_cleaned": stray_rules_cleaned,
+        "agents_synced": agents_synced,
+        "warnings": warnings,
+    }
+
+
+def _clean_state_offline(
+    state_dir: Path,
+    keep_days: float,
+    target_dir: str,
+    dry_run: bool,
+    deep: bool,
+) -> dict[str, Any]:
+    now = time.time()
+    cutoff = now - max(0.0, keep_days) * 86400.0
+    removed_slots: list[dict[str, Any]] = []
+    cleaned_workspaces: list[str] = []
+    cleaned_state_files: list[str] = []
+    metrics_reset: list[str] = []
+    removed_task_files = 0
+    removed_task_dirs = 0
+
+    pool_file = state_dir / "conv_pool.json"
+    scan_bases: set[Path] = set()
+    if target_dir:
+        tp = Path(target_dir).expanduser().resolve()
+        if tp.is_dir():
+            scan_bases.add(tp)
+
+    if pool_file.is_file():
+        try:
+            pool_data = json.loads(pool_file.read_text(encoding="utf-8"))
+        except Exception:
+            pool_data = None
+        if isinstance(pool_data, dict) and isinstance(pool_data.get("conversations"), dict):
+            convs = pool_data["conversations"]
+            changed = False
+            max_turns = max(1, int(os.environ.get("GEMINI_DOCK_MAX_SLOT_TURNS", "6")))
+            for cid in list(convs.keys()):
+                entry = convs.get(cid)
+                if not isinstance(entry, dict):
+                    removed_slots.append({"conv_id": cid, "reason": "corrupt_entry"})
+                    if not dry_run:
+                        del convs[cid]
+                        changed = True
+                    continue
+                bpid = int(entry.get("busy_pid") or 0)
+                if entry.get("status") == "busy" and _pid_alive(bpid):
+                    if entry.get("mount_dir"):
+                        scan_bases.add(Path(str(entry["mount_dir"])))
+                    continue
+                raw_mount = str(entry.get("mount_dir") or "").strip()
+                emount = os.path.realpath(raw_mount) if raw_mount else ""
+                turns_val = int(entry.get("turns") or 0)
+                last_done = entry.get("last_done")
+                last_outcome = str(entry.get("last_outcome") or "")
+                last_proj = str(entry.get("last_project_dir") or "").strip()
+                reason = ""
+                if not emount or not os.path.isdir(emount):
+                    reason = "missing_mount_dir"
+                elif turns_val >= max_turns or entry.get("stale"):
+                    reason = "stale"
+                elif last_done is False or (last_outcome and last_outcome != "done"):
+                    reason = f"failed_or_cooldown:{last_outcome or 'failed'}"
+                elif turns_val > 0 and not last_proj:
+                    reason = "legacy_unscoped_slot"
+                if reason:
+                    removed_slots.append({"conv_id": cid, "mount_dir": emount, "turns": turns_val, "reason": reason})
+                    if not dry_run:
+                        del convs[cid]
+                        changed = True
+                elif emount:
+                    scan_bases.add(Path(emount))
+            if changed and not dry_run:
+                tmp = pool_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(pool_data, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(pool_file)
+
+    tasks_dir = state_dir / "tasks"
+    if tasks_dir.is_dir():
+        for tf in sorted(tasks_dir.iterdir()):
+            if not tf.is_file():
+                continue
+            if tf.suffix == ".tmp":
+                removed_task_files += 1
+                if not dry_run:
+                    tf.unlink(missing_ok=True)
+                continue
+            if tf.suffix == ".json":
+                try:
+                    st = json.loads(tf.read_text(encoding="utf-8"))
+                    is_active = st.get("status") in ("running", "queued", "pending")
+                    expired = tf.stat().st_mtime < cutoff
+                except Exception:
+                    is_active = False
+                    expired = True
+                if not is_active and expired:
+                    removed_task_files += 1
+                    if not dry_run:
+                        tf.unlink(missing_ok=True)
+
+    for base in sorted(scan_bases):
+        ws_root = base / ".geminidock-workspaces"
+        if ws_root.is_dir():
+            for sub in sorted(ws_root.iterdir()):
+                if sub.is_dir():
+                    cleaned_workspaces.append(str(sub))
+                    if not dry_run:
+                        shutil.rmtree(sub, ignore_errors=True)
+        td_root = base / ".geminidock-tasks"
+        if td_root.is_dir():
+            for sub in sorted(td_root.iterdir()):
+                if sub.is_dir():
+                    try:
+                        if sub.stat().st_mtime < cutoff:
+                            removed_task_dirs += 1
+                            if not dry_run:
+                                shutil.rmtree(sub, ignore_errors=True)
+                    except OSError:
+                        pass
+
+    if state_dir.is_dir():
+        for item in sorted(state_dir.iterdir()):
+            if not item.is_file():
+                continue
+            nm = item.name
+            if nm.endswith(".tmp") or nm.startswith("draft-backup-"):
+                cleaned_state_files.append(str(item))
+                if not dry_run:
+                    item.unlink(missing_ok=True)
+            elif nm.startswith("conv_pool.json.corrupt."):
+                try:
+                    age_sec = now - item.stat().st_mtime
+                except OSError:
+                    age_sec = 0.0
+                if deep or age_sec >= 86400.0:
+                    cleaned_state_files.append(str(item))
+                    if not dry_run:
+                        item.unlink(missing_ok=True)
+        for mf_name in ("helper_metrics.jsonl", "lock_hold.jsonl"):
+            mf = state_dir / mf_name
+            if mf.is_file():
+                metrics_reset.append(mf_name)
+                if not dry_run:
+                    mf.unlink(missing_ok=True)
+
+    return {
+        "ok": True,
+        "offline": True,
+        "dry_run": dry_run,
+        "deep": deep,
+        "keep_days": keep_days,
+        "removed_slots": removed_slots,
+        "removed_slots_count": len(removed_slots),
+        "cleaned_workspaces": cleaned_workspaces,
+        "removed_task_files": removed_task_files,
+        "removed_task_dirs": removed_task_dirs,
+        "cleaned_state_files": cleaned_state_files,
+        "metrics_reset": metrics_reset,
+        "model_optimized": None,
+        "replenished_slots": [],
+        "optimize_skipped_reason": "daemon_disabled_or_offline",
+        "nested_connected_folders": [],
+        "warnings": [],
+    }
+
+
+def cmd_clean(args) -> int:
+    install_dir = _default_install_dir()
+    dry_run = bool(getattr(args, "dry_run", False))
+    deep = bool(getattr(args, "deep", False))
+    upgrade_mode = bool(getattr(args, "upgrade_mode", False))
+    no_agents = bool(getattr(args, "no_agents", False))
+    no_optimize = bool(getattr(args, "no_optimize", False))
+    raw_kd = getattr(args, "keep_days", None)
+    keep_days = (1.0 if deep else (3.0 if upgrade_mode else 7.0)) if raw_kd is None else max(0.0, float(raw_kd))
+    target_dir = (getattr(args, "dir", None) or "").strip()
+    warm_slots = max(0, min(6, int(getattr(args, "warm_slots", 2) or 2)))
+
+    proc_rep = _reap_leaked_and_orphan_processes(STATE_DIR, install_dir, dry_run=dry_run)
+    host_rep = _clean_host_artifacts(
+        install_dir=install_dir,
+        dry_run=dry_run,
+        deep=deep,
+        upgrade_mode=upgrade_mode,
+        no_agents=no_agents,
+    )
+
+    use_daemon_flag = os.environ.get("GEMINI_APP_RUN_USE_DAEMON", "1").strip() != "0" and _use_daemon()
+    daemon_rep: dict[str, Any]
+    if use_daemon_flag:
+        try:
+            rpc_timeout = 120.0 if (not no_optimize and not dry_run) else 30.0
+            daemon_rep = _daemon_client().call(
+                "clean_state",
+                {
+                    "dry_run": dry_run,
+                    "deep": deep,
+                    "keep_days": keep_days,
+                    "dir": target_dir,
+                    "purge_legacy_slots": True,
+                    "prune_nested_mounts": True,
+                    "reset_metrics": True,
+                    "optimize_live": not no_optimize,
+                    "warm_slots": warm_slots,
+                    "target_model": "strongest",
+                },
+                timeout_sec=rpc_timeout,
+            )
+        except Exception as exc:
+            daemon_rep = _clean_state_offline(STATE_DIR, keep_days=keep_days, target_dir=target_dir, dry_run=dry_run, deep=deep)
+            daemon_rep.setdefault("warnings", []).append(f"daemon clean_state 回退离线清理: {exc}")
+    else:
+        daemon_rep = _clean_state_offline(STATE_DIR, keep_days=keep_days, target_dir=target_dir, dry_run=dry_run, deep=deep)
+
+    stale_mcp = _find_stale_mcp_processes(install_dir / "mcp_server.py")
+    all_warnings = list(host_rep.get("warnings") or []) + list(daemon_rep.get("warnings") or [])
+
+    payload = {
+        "ok": bool(daemon_rep.get("ok", True)),
+        "dry_run": dry_run,
+        "deep": deep,
+        "keep_days": keep_days,
+        "processes": proc_rep,
+        "host": host_rep,
+        "daemon": daemon_rep,
+        "stale_mcp_processes": stale_mcp,
+        "warnings": all_warnings,
+    }
+
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if payload["ok"] else 1
+
+    tag = "[dry-run] " if dry_run else ""
+    print(f"=== {tag}GeminiDock 一键纯净清理与优化汇总 ===")
+    print(
+        f"  - 会话池净化: 移除脏/老化/失效/跨项目污染槽位 {daemon_rep.get('removed_slots_count', 0)} 个"
+        + (f"（原因: {', '.join(sorted({str(s.get('reason','')) for s in (daemon_rep.get('removed_slots') or [])}))}）" if daemon_rep.get("removed_slots") else "")
+    )
+    print(
+        f"  - 状态与残留: 孤儿 CoW 工作区 {len(daemon_rep.get('cleaned_workspaces') or [])} 个，"
+        f"过期任务文件 {daemon_rep.get('removed_task_files', 0)} 个，交接目录 {daemon_rep.get('removed_task_dirs', 0)} 个，"
+        f"临时/损坏文件 {len(daemon_rep.get('cleaned_state_files') or [])} 个，"
+        f"重置旧指标 {len(daemon_rep.get('metrics_reset') or [])} 项"
+    )
+    print(
+        f"  - 宿主与环境: 误置/缓存/旧软链 {len(host_rep.get('removed_paths') or [])} 项，"
+        f".bak 备份 {len(host_rep.get('removed_bak_files') or [])} 个，"
+        f"Shell RC 去重 {len(host_rep.get('rc_updates') or [])} 份，"
+        f"误放规则清理 {len(host_rep.get('stray_rules_cleaned') or [])} 份，"
+        f"孤儿/泄漏进程 {len(proc_rep.get('reaped_pids') or [])} 个"
+    )
+    mopt = daemon_rep.get("model_optimized")
+    if isinstance(mopt, dict):
+        if mopt.get("ok"):
+            print(f"  - 模型校准: {mopt.get('before') or '?'} -> {mopt.get('after') or 'strongest'}")
+        else:
+            print(f"  - 模型校准: 未切换（{mopt.get('warning') or 'unavailable'}）")
+    repl = daemon_rep.get("replenished_slots") or []
+    if repl:
+        print(f"  - 暖槽补齐: 已新建 {len(repl)} 个全新 turns=0 暖槽")
+    if daemon_rep.get("optimize_skipped_reason"):
+        print(f"  - 实时优化跳过: {daemon_rep['optimize_skipped_reason']}（不影响清理生效）")
+    for nc in (daemon_rep.get("nested_connected_folders") or []):
+        print(f"  - 提示: Gemini.app 同时连接了父子目录 {nc.get('parent')} -> {nc.get('child')}（池内已自动清理子目录重复槽位）")
+    if stale_mcp:
+        desc = ", ".join(f"PID={x['pid']}({x['host_app']})" for x in stale_mcp)
+        print(f"  - 滞留旧版 mcp_server.py: {desc}（如需加载新工具定义，请重启对应宿主应用）")
+    for w in all_warnings:
+        print(f"  - 警告: {w}")
+    return 0 if payload["ok"] else 1
+
+
 DEFAULT_REPO_URL = os.environ.get("GEMINIDOCK_REPO_URL") or "https://github.com/miounet11/geminidock.git"
 DEFAULT_REPO_REF = os.environ.get("GEMINIDOCK_REF") or "main"
 
@@ -4309,7 +4954,7 @@ def _read_installed_version(install_dir: Path | None = None) -> str:
                     return v
         except OSError:
             pass
-    return "3.2.0"
+    return "3.3.0"
 
 
 def _read_install_meta(install_dir: Path) -> dict:
@@ -4550,6 +5195,12 @@ def cmd_upgrade(args) -> int:
         cmd.append("--with-agents")
     if getattr(args, "force_compile", False):
         cmd.append("--force-compile")
+    if getattr(args, "no_clean", False):
+        cmd.append("--no-clean")
+    if getattr(args, "deep", False):
+        cmd.append("--deep-clean")
+    if getattr(args, "no_optimize", False):
+        cmd.append("--no-optimize")
     if os.environ.get("GEMINIDOCK_UPGRADE_NO_COMPILE") == "1":
         cmd.append("--no-compile")
 
@@ -4587,6 +5238,8 @@ def cmd_upgrade(args) -> int:
         "source_dir": str(run_src),
         "daemon_version": daemon_health.get("version") if isinstance(daemon_health, dict) else "",
         "daemon_ok": bool(daemon_health.get("ok")) if isinstance(daemon_health, dict) else False,
+        "pool_summary": daemon_health.get("pool_summary") if isinstance(daemon_health, dict) else None,
+        "current_model": daemon_health.get("current_model") if isinstance(daemon_health, dict) else None,
         "doctor_rc": doctor_rc,
     }
     if args.json:
@@ -4653,8 +5306,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "command",
         nargs="?",
-        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "release-slot", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "set-model", "wait", "gc", "fleet", "upgrade", "update", "version"],
-        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / release-slot / dismiss-backup-prompt / conv-health / rename-conv / read-model / set-model / wait / gc / fleet / upgrade / version",
+        choices=["status", "check", "dump", "resolve-mount", "connect-folder", "setup-roots", "prepare-pool", "pool-status", "pool-free", "release-slot", "dismiss-backup-prompt", "conv-health", "conv-activity", "rename-conv", "read-model", "set-model", "wait", "gc", "clean", "doctor-fix", "repair", "fleet", "upgrade", "update", "version"],
+        help="子命令：status / check / dump / resolve-mount / connect-folder / setup-roots / prepare-pool / pool-status / pool-free / release-slot / dismiss-backup-prompt / conv-health / rename-conv / read-model / set-model / wait / gc / clean / fleet / upgrade / version",
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 或 wait 使用，传入目录或 task_id 列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
@@ -4683,8 +5336,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--count", type=int, default=1, help="配合 prepare-pool 使用，预建复用会话槽位数（默认 1）")
     p.add_argument("--rotate-stale", action="store_true", help="配合 prepare-pool 使用，先摘除目标挂载下已标为 stale 的旧槽再新建")
     p.add_argument("--any", action="store_true", help="配合 wait 使用，任一任务完成即返回")
-    p.add_argument("--keep-days", type=float, default=7.0, help="配合 gc 使用，保留最近多少天的任务状态与交接目录（默认 7）")
-    p.add_argument("--dry-run", action="store_true", help="配合 gc / upgrade 使用，仅预览不修改")
+    p.add_argument("--keep-days", type=float, default=None, help="配合 gc / clean 使用，保留最近多少天的任务状态与交接目录（gc 默认 7，clean 默认 7/3/1）")
+    p.add_argument("--dry-run", action="store_true", help="配合 gc / clean / upgrade 使用，仅预览不修改")
+    p.add_argument("--deep", action="store_true", help="配合 clean / upgrade 使用，深度清理白名单 .bak、旧安装备份并收紧保留期至 1 天")
+    p.add_argument("--no-optimize", action="store_true", help="配合 clean / upgrade 使用，仅清理残留，不自动切模型与补建暖槽")
+    p.add_argument("--no-clean", action="store_true", help="配合 upgrade 使用，跳过升级后自动一键清理与优化")
+    p.add_argument("--upgrade-mode", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--warm-slots", type=int, default=2, help="配合 clean 使用，顶层父目录目标全新 turns=0 暖槽数（默认 2）")
     p.add_argument("--check", action="store_true", help="配合 upgrade 使用，仅检查远端最新版本")
     p.add_argument("--ref", default="", help="配合 upgrade 使用，指定升级分支或 Tag（默认 main）")
     p.add_argument("--repo", default="", help="配合 upgrade 使用，指定源码 Git 仓库地址")
@@ -4759,6 +5417,8 @@ def main() -> int:
         return cmd_wait(args)
     if args.command == "gc":
         return cmd_gc(args)
+    if args.command in ("clean", "doctor-fix", "repair"):
+        return cmd_clean(args)
     if args.command == "fleet":
         return cmd_fleet(args)
     if args.command in ("upgrade", "update"):

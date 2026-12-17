@@ -2,6 +2,20 @@
 
 本项目所有重要变更均记录于此。
 
+## [3.3.0] - 2026-12-17
+
+### 一键纯净升级与历史污染彻底清除
+- **新增守护进程 `clean_state` RPC (`geminidockd.py`)**：
+  - 严格保留活跃 `busy` 槽位与活跃 `fleet` 工作区，自动剔除 `stale`、失败/冷却/错配、跨机、`mount_dir` 失效、嵌套子挂载重复槽以及 v3.2 前未记录 `last_project_dir` 的跨项目历史脏槽；
+  - 同时修复 `_try_dispatch_record` 中 `turns > 0` 且缺少 `last_project_dir` 时未触发跨项目新建洁净槽的漏网分支；
+  - 自动清理孤儿 `.geminidock-workspaces/` APFS CoW 目录、过期/损坏 `tasks/*.json` 与 `.geminidock-tasks/*`、临时 `.tmp` / `draft-backup-*` / 死进程 `lock_queue/*`，并重置陈旧 `helper_metrics.jsonl` / `lock_hold.jsonl` 与内存冷却缓存；
+  - 在空闲、未锁屏且 `composer_has_draft == False` 的安全条件下，自动将模型校准为 `strongest`（`Neon xhigh` 优先）并在最宽已授权父目录补齐全新 `turns=0` 暖槽。
+- **新增 `geminidock clean` CLI（别名 `doctor-fix` / `repair`，快捷命令 `gclean` / `gfix`）**：
+  - 支持 `--dry-run`、`--deep`、`--no-optimize`、`--keep-days`、`--warm-slots`、`--json`；
+  - 清理错放 `~/.gemini/config/skills/gemini-app`、`$INSTALL_DIR/__pycache__` / `*.pyc` / `*.tmp`、失效或旧 `gemini-app-kit` 软链、非规范位置误放规则片段（`~/.gemini/GEMINI.md`、`~/.claude/CLAUDE.md`、`~/.cursorrules`、`~/.grok/GROK.md`，100% 保留用户原有规则）、白名单 `.bak`（`--deep` 或超过 7 天），并去重 `~/.zshrc` 等 shell 配置中的重复 PATH 与快捷脚本引用；
+  - 精确识别滞留旧版 `mcp_server.py` 对应的父宿主应用名（如 `Cursor.app`）。
+- **`geminidock upgrade` & `install.sh` 默认升级即净化**：升级完成后自动执行 `geminidock clean --upgrade-mode`（支持 `--no-clean` / `--deep` / `--no-optimize`），升级与体检一次到位；`mcp_server.py` 与 `ax_helper.swift` 保持零改动，继续支持零重启热生效与免重授 macOS TCC 权限。
+
 ## [3.2.0] - 2026-12-17
 
 ### 最高质量工程引擎（默认 Neon xhigh 编码 / 并发防互删 / 跨项目洁净新槽）

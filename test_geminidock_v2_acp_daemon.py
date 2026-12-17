@@ -2472,7 +2472,7 @@ print(json.dumps({"ok": True, "code": 0, "oneshot": True}))
 
             send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
             r1 = recv_until(1)
-            self.assertEqual(r1["result"]["agentInfo"]["version"], "3.2.0")
+            self.assertEqual(r1["result"]["agentInfo"]["version"], "3.3.0")
             send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
             send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(self.proj_app)}})
             sid = recv_until(2)["result"]["sessionId"]
@@ -2798,6 +2798,131 @@ print(json.dumps({"ok": True, "code": 0, "oneshot": True}))
             self.assertTrue(conts, logs)
             self.assertIn("提醒：请把当前分析或实现结果写入", conts[-1]["prompt"])
             daemon.handle_rpc("cancel_task", {"task_id": sub["task_id"]})
+        finally:
+            if daemon is not None:
+                daemon._stop_event.set()
+                daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+    def test_v33_clean_state_prunes_polluted_slots_orphan_workspaces_and_preserves_busy(self):
+        """v3.3.0: clean_state 清除 stale/failed/foreign/nested/legacy 脏槽、孤儿工作区与旧指标，严格保留活跃 busy 槽与活跃 fleet，并支持实时优化。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import fleet_engine
+        import geminidockd
+
+        parent_real = os.path.realpath(str(self.parent_dev))
+        app_real = os.path.realpath(str(self.proj_app))
+        other_proj = self.parent_dev / "other_clean_proj"
+        other_proj.mkdir(exist_ok=True)
+        missing_dir = self.parent_dev / "deleted_proj"
+
+        cid_busy = "sidebar.conversation.c_clean_busy"
+        cid_fresh = "sidebar.conversation.c_clean_fresh"
+        cid_stale = "sidebar.conversation.c_clean_stale"
+        cid_failed = "sidebar.conversation.c_clean_failed"
+        cid_foreign = "sidebar.conversation.c_clean_foreign"
+        cid_nested = "sidebar.conversation.c_clean_nested"
+        cid_legacy = "sidebar.conversation.c_clean_legacy"
+        cid_missing = "sidebar.conversation.c_clean_missing"
+
+        self._write_pool({
+            cid_busy: {"mount_dir": parent_real, "last_project_dir": app_real, "status": "busy", "busy_pid": os.getpid(), "task_id": "t_live_busy", "turns": 1, "last_used_ts": 100.0},
+            cid_fresh: {"mount_dir": parent_real, "last_project_dir": app_real, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 90.0, "last_done": True, "last_outcome": "done"},
+            cid_stale: {"mount_dir": parent_real, "last_project_dir": app_real, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 12, "last_used_ts": 80.0, "last_done": True, "last_outcome": "done"},
+            cid_failed: {"mount_dir": parent_real, "last_project_dir": app_real, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 1, "last_used_ts": time.time(), "last_done": False, "last_outcome": "failed"},
+            cid_foreign: {"mount_dir": parent_real, "machine_id": "other-mac", "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 70.0},
+            cid_nested: {"mount_dir": app_real, "last_project_dir": app_real, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 60.0},
+            cid_legacy: {"mount_dir": parent_real, "status": "idle", "busy_pid": 0, "task_id": "", "turns": 2, "last_used_ts": 50.0, "last_done": True, "last_outcome": "done"},
+            cid_missing: {"mount_dir": str(missing_dir), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 40.0},
+        })
+
+        ws_root = self.parent_dev / ".geminidock-workspaces"
+        orphan_ws = ws_root / "fleet_dead_001"
+        active_ws = ws_root / "fleet_alive_001"
+        (orphan_ws / "lane-1").mkdir(parents=True, exist_ok=True)
+        (active_ws / "lane-1").mkdir(parents=True, exist_ok=True)
+
+        (self.state_dir / "helper_metrics.jsonl").write_text('{"ok":true}\n', encoding="utf-8")
+        (self.state_dir / "lock_hold.jsonl").write_text('{"wait_sec":0.1}\n', encoding="utf-8")
+        (self.state_dir / "stale.tmp").write_text("tmp", encoding="utf-8")
+        old_task_json = self.state_dir / "tasks" / "old_task.json"
+        old_task_json.parent.mkdir(parents=True, exist_ok=True)
+        old_task_json.write_text('{"task_id":"old_task","status":"done"}', encoding="utf-8")
+        old_ts = time.time() - 10 * 86400.0
+        os.utime(old_task_json, (old_ts, old_ts))
+
+        old_env = {k: os.environ.get(k) for k in ("FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS", "GEMINI_DOCK_ALLOW_LIVE_OPTIMIZE", "FAKE_MODEL_NAME")}
+        os.environ["FAKE_HELPER_LOG"] = str(self.log_file)
+        os.environ["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.parent_dev), str(self.proj_app)])
+        os.environ["FAKE_MODEL_NAME"] = "Hydrogen"
+        daemon = None
+        try:
+            daemon = geminidockd.GeminiDockDaemon(self.state_dir, self.helper)
+            # Mark t_live_busy as running in daemon._tasks & fleet_alive_001 as active fleet
+            busy_rec = geminidockd.TaskRecord(
+                task_id="t_live_busy",
+                project_dir=self.proj_app,
+                mount_dir=parent_real,
+                task_dir=self.parent_dev / ".geminidock-tasks" / "t_live_busy",
+                brief_path=self.parent_dev / ".geminidock-tasks" / "t_live_busy" / "brief.md",
+                result_path=self.parent_dev / ".geminidock-tasks" / "t_live_busy" / "result.md",
+                conv_id=cid_busy,
+                mode="default",
+                timeout_min=5.0,
+                no_reserve=True,
+                state_file=self.state_dir / "tasks" / "t_live_busy.json",
+            )
+            busy_rec.status = "running"
+            daemon._tasks["t_live_busy"] = busy_rec
+
+            frec = fleet_engine.FleetRecord(
+                fleet_id="fleet_alive_001",
+                repo_dir=self.proj_app,
+                mount_dir=parent_real,
+                isolation="cow",
+                max_concurrency=2,
+                waves={"lane-1": 1},
+                lanes=[{"id": "lane-1"}],
+                state_file=self.state_dir / "tasks" / "fleet_alive_001.json",
+            )
+            daemon.fleet._fleets["fleet_alive_001"] = frec
+
+            # 1. dry_run should not modify anything
+            dry = daemon.handle_rpc("clean_state", {"dry_run": True, "optimize_live": False})
+            self.assertTrue(dry.get("ok"), dry)
+            self.assertEqual(dry.get("removed_slots_count"), 6)
+            self.assertEqual(dry.get("cleaned_workspaces"), [str(orphan_ws.resolve())])
+            self.assertTrue(orphan_ws.exists())
+            self.assertTrue((self.state_dir / "helper_metrics.jsonl").exists())
+
+            # 2. real clean_state removes polluted slots & orphan ws, keeps busy & fresh & active fleet
+            res = daemon.handle_rpc("clean_state", {"dry_run": False, "optimize_live": False})
+            self.assertTrue(res.get("ok"), res)
+            self.assertEqual(res.get("removed_slots_count"), 6)
+            self.assertFalse(orphan_ws.exists())
+            self.assertTrue(active_ws.exists())
+            self.assertFalse((self.state_dir / "helper_metrics.jsonl").exists())
+            self.assertFalse((self.state_dir / "lock_hold.jsonl").exists())
+            self.assertFalse((self.state_dir / "stale.tmp").exists())
+            self.assertFalse(old_task_json.exists())
+
+            pool_after = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))["conversations"]
+            self.assertEqual(set(pool_after.keys()), {cid_busy, cid_fresh})
+
+            # 3. live optimize switches model to strongest and replenishes turns=0 warm slots to target=2
+            daemon._tasks.pop("t_live_busy", None)
+            self._write_pool({cid_fresh: pool_after[cid_fresh]})
+            os.environ["GEMINI_DOCK_ALLOW_LIVE_OPTIMIZE"] = "1"
+            opt_res = daemon.handle_rpc("clean_state", {"dry_run": False, "optimize_live": True, "warm_slots": 2})
+            self.assertTrue(opt_res.get("ok"), opt_res)
+            self.assertEqual(opt_res.get("optimize_skipped_reason"), "")
+            self.assertTrue((opt_res.get("model_optimized") or {}).get("ok"), opt_res)
+            self.assertEqual(len(opt_res.get("replenished_slots") or []), 1)
         finally:
             if daemon is not None:
                 daemon._stop_event.set()

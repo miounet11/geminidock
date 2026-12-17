@@ -3,7 +3,7 @@ name: gemini-app
 description: 把代码编写、重构、只读规划、代码审查、联网调研或排查任务派给本机 Gemini 桌面版（Task 模式）在后台并发执行，支持异步 submit/wait/steer/cancel、ACP v1 协议与同对话追问。
 ---
 
-# 用本机 Gemini App 当后台并行子代理（v3.2.0 最高质量工程引擎 + 一键自升级）
+# 用本机 Gemini App 当后台并行子代理（v3.3.0 最高质量工程引擎 + 一键纯净升级）
 
 当需要把任务分派给本机 `/Applications/Gemini.app` 的 Task 模式处理时，优先使用 **`gemini-app` MCP v2（异步并发 + 自动排队）** 或 **`clavue` 原生 ACP Peer（`gemini-desktop`）**，也可直接调用 `gemini-app-run` CLI。
 
@@ -14,7 +14,7 @@ description: 把代码编写、重构、只读规划、代码审查、联网调�
 2. **宿主机 `verify_cmd` + 自动修复闭环**：单路可写任务传入 `verify_cmd` 与 `max_repair_turns=2`，`geminidockd` 自动挂载完整 Node/nvm/Go/Homebrew PATH 跑验证，失败或越界 `write_scope` 时自动同会话修到绿；`shared` 并发自动排除队友文件且不抢跑全仓验收。
 3. **洁净上下文 & 顶层父目录暖槽**：只连顶层工作目录（`geminidock connect-folder --dir ~/dev`）并预建 3–4 个暖槽；`v3.2.0` 支持跨项目自动优先全新洁净槽（`last_project_dir` 亲和 + 6 轮轮换）、180s 智能空结果提醒、多信号工作区保活与空闲静默轮换老化槽。**禁止要求用户为单个子项目手工新建零散会话。**
 4. **联网深度调研（`gw:` / `task_type="research"`）**：激活 Gemini.app 原生 `google:search` / `google:browse` 查最新一手官方文档并返回真实来源 URL。
-5. **坏槽自愈 & 一键升级**：遇残留异常先 `release_slot(conv_id="all_failed")`；多 Mac 同账号按 `machine_id` 隔离；Clavue worktree 禁放 `/tmp`；本机升级直接运行 `geminidock upgrade`（新机一行安装：`curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash`）。
+5. **一键纯净清理 & 自升级**：日常遇到历史脏槽、孤儿工作区或残留规则直接运行 `geminidock clean`（或 `--deep` / `gclean`），自动清除全部历史污染并安全校准 `Neon xhigh` + 补齐全新 `turns=0` 暖槽；本机升级直接运行 `geminidock upgrade` 自动完成源码更新、宿主同步、纯净清理与体检（新机一行安装：`curl -fsSL https://raw.githubusercontent.com/miounet11/geminidock/main/install.sh | bash`）。
 
 ## 适用与分工建议
 - **主动让 Gemini 桌面端参与的 5 类高频场景**：
@@ -30,7 +30,7 @@ description: 把代码编写、重构、只读规划、代码审查、联网调�
 1. **查槽位与队列**：`pool_status(dir="/path/to/project")`（父目录 `~/dev` 的暖槽可自动复用，返回 `active_tasks_detail`、`pool_summary` 与 `queue_waiting`）。
 2. **异步派发与 10 任务排队**（1~2 秒即返回 `task_id`，默认 `clean_repo=true` 把交接文件放到父挂载根 `.geminidock-tasks/` 不污染 Git 仓，`queue_if_busy=true` 槽忙自动排队返回 `status="queued"` 与 `queue_position`）：
    ```json
-   submit(dir="/path/to/project", brief_text="...", mode="plan", clean_repo=true, no_reserve=true, model="carbon", queue_if_busy=true, priority=5, serialize_repo_writes=true)
+   submit(dir="/path/to/project", brief_text="...", mode="plan", clean_repo=true, no_reserve=true, model="strongest", queue_if_busy=true, priority=5, serialize_repo_writes=true)
    ```
    - `mode="plan"` 默认启用 `no_reserve=true`；首行含 `[重]`/`[方案]` 或显式传 `model="carbon"` / `"neon"` / `"strongest"` 时纯后台自动切换模型（支持 `carbon:highest` 等后缀自动剥离）。
    - 同仓库可写任务（`serialize_repo_writes=true`）自动串行防冲突；只读 `mode="plan"` 与其他仓库任务不阻塞并发；多 Mac 同账号按 `machine_id` 自动隔离槽位。

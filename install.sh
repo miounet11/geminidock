@@ -9,6 +9,9 @@ main() {
   local ADD_PATH=0
   local WITH_AGENTS=-1
   local REPAIR_MODE=0
+  local NO_CLEAN=0
+  local DEEP_CLEAN=0
+  local NO_OPTIMIZE=0
   local INSTALL_DIR="${GEMINIDOCK_DIR:-${GEMINI_APP_KIT_DIR:-$HOME/.local/share/geminidock}}"
   local REPO_URL="${GEMINIDOCK_REPO_URL:-https://github.com/miounet11/geminidock.git}"
   local REPO_REF="${GEMINIDOCK_REF:-main}"
@@ -31,6 +34,9 @@ main() {
   --with-agents    安装后自动幂等运行 setup-agent.sh --agent all 同步宿主配置
   --no-agents      跳过自动同步宿主配置
   --repair         显式启用历史安装残留自愈修复（默认在真实安装/升级时自动执行）
+  --no-clean       跳过安装/升级后自动运行 geminidock clean 清理历史污染与优化槽位
+  --deep-clean     深度清理模式（同时清理白名单 .bak、旧安装备份并收紧任务保留期至 1 天）
+  --no-optimize    清理历史污染但跳过自动切模型（strongest）与补建全新 turns=0 暖槽
   --repo <url>     自定义源码 Git 仓库地址（默认 https://github.com/miounet11/geminidock.git）
   --ref <ref>      自定义分支 / Tag / Commit（默认 main）
   --prefix <dir>   自定义安装目录（默认 ~/.local/share/geminidock）
@@ -48,6 +54,9 @@ EOF
       --with-agents) WITH_AGENTS=1; shift ;;
       --no-agents) WITH_AGENTS=0; shift ;;
       --repair) REPAIR_MODE=1; shift ;;
+      --no-clean) NO_CLEAN=1; shift ;;
+      --deep-clean) DEEP_CLEAN=1; shift ;;
+      --no-optimize) NO_OPTIMIZE=1; shift ;;
       --repo)
         if [[ $# -lt 2 ]]; then
           echo "错误：--repo 需要指定仓库地址" >&2
@@ -169,12 +178,15 @@ EOF
     if [[ "$NO_COMPILE" -eq 1 ]]; then FWD_ARGS+=("--no-compile"); fi
     if [[ "$FORCE_COMPILE" -eq 1 ]]; then FWD_ARGS+=("--force-compile"); fi
     if [[ "$REPAIR_MODE" -eq 1 ]]; then FWD_ARGS+=("--repair"); fi
+    if [[ "$NO_CLEAN" -eq 1 ]]; then FWD_ARGS+=("--no-clean"); fi
+    if [[ "$DEEP_CLEAN" -eq 1 ]]; then FWD_ARGS+=("--deep-clean"); fi
+    if [[ "$NO_OPTIMIZE" -eq 1 ]]; then FWD_ARGS+=("--no-optimize"); fi
     exec env GEMINIDOCK_BOOTSTRAPPED=1 bash "$MANAGED_SRC_DIR/install.sh" ${FWD_ARGS[@]+"${FWD_ARGS[@]}"}
   fi
 
-  local INSTALL_VERSION="3.2.0"
+  local INSTALL_VERSION="3.3.0"
   if [[ -f "$SCRIPT_DIR/VERSION" ]]; then
-    INSTALL_VERSION="$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo '3.2.0')"
+    INSTALL_VERSION="$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo '3.3.0')"
   fi
 
   local BIN_DIR="$HOME/.local/bin"
@@ -618,37 +630,72 @@ PY
       echo "✓ 已预启动最新版 geminidockd 守护进程 (v${INSTALL_VERSION})"
     fi
 
-    "$BIN_LINK" release-slot --all-failed >/dev/null 2>&1 || true
-    "$BIN_LINK" gc --keep-days 7 >/dev/null 2>&1 || true
+    if [[ "$NO_CLEAN" -eq 0 ]]; then
+      local CLEAN_ARGS=("clean" "--upgrade-mode")
+      if [[ "$DEEP_CLEAN" -eq 1 ]]; then
+        CLEAN_ARGS+=("--deep")
+      fi
+      if [[ "$NO_OPTIMIZE" -eq 1 || "${GEMINI_APP_RUN_USE_DAEMON:-1}" == "0" || "${GEMINI_APP_RUN_NO_DAEMON:-0}" == "1" ]]; then
+        CLEAN_ARGS+=("--no-optimize")
+      fi
+      echo ""
+      "$BIN_LINK" ${CLEAN_ARGS[@]+"${CLEAN_ARGS[@]}"} || true
+    fi
 
-    local STALE_MCP_PIDS=""
+    local STALE_MCP_DESC=""
     if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
-      STALE_MCP_PIDS="$(python3 - "$INSTALL_DIR/mcp_server.py" <<'PY' 2>/dev/null || true
-import datetime, subprocess, sys
+      STALE_MCP_DESC="$(python3 - "$INSTALL_DIR/mcp_server.py" <<'PY' 2>/dev/null || true
+import datetime, os, re, subprocess, sys
 from pathlib import Path
 mcp_path = Path(sys.argv[1])
 mtime = mcp_path.stat().st_mtime
-p = subprocess.run(["ps", "-eo", "pid=,lstart=,args="], capture_output=True, text=True, timeout=5)
-stale = []
+p = subprocess.run(["ps", "-eo", "pid=,ppid=,lstart=,args="], capture_output=True, text=True, timeout=5)
+pid_map = {}
+rows = []
 for ln in p.stdout.splitlines():
-    if str(mcp_path) not in ln:
+    parts = ln.strip().split(None, 7)
+    if len(parts) < 8:
         continue
-    parts = ln.strip().split(None, 6)
-    if len(parts) < 7:
+    pid, ppid, lstart_str, args_str = parts[0], parts[1], " ".join(parts[2:7]), parts[7]
+    pid_map[pid] = (ppid, args_str)
+    rows.append((pid, ppid, lstart_str, args_str))
+
+def resolve_app(ppid):
+    cur = ppid
+    apps, agents, seen = [], [], set()
+    for _ in range(8):
+        if not cur or cur in ("0", "1") or cur in seen or cur not in pid_map:
+            break
+        seen.add(cur)
+        nppid, cmd = pid_map[cur]
+        m = re.search(r"/([^/]+\.app)/", cmd)
+        if m and m.group(1) not in apps:
+            apps.append(m.group(1))
+        else:
+            head = os.path.basename((cmd.split() or [""])[0])
+            if head in ("agy", "codex", "claude", "grok-agents", "clavue", "clavue-go") and head not in agents:
+                agents.append(head)
+        cur = nppid
+    if agents and apps:
+        return f"{agents[0]} ({apps[0]})"
+    return apps[0] if apps else (agents[0] if agents else "unknown")
+
+stale = []
+for pid, ppid, lstart_str, args_str in rows:
+    if str(mcp_path) not in args_str:
         continue
-    pid = parts[0]
     try:
-        dt = datetime.datetime.strptime(" ".join(parts[1:6]), "%a %b %d %H:%M:%S %Y")
+        dt = datetime.datetime.strptime(lstart_str, "%a %b %d %H:%M:%S %Y")
         if dt.timestamp() < mtime - 2.0:
-            stale.append(pid)
+            stale.append(f"{pid}({resolve_app(ppid)})")
     except Exception:
         pass
-print(" ".join(stale))
+print(", ".join(stale))
 PY
 )"
     fi
-    if [[ -n "${STALE_MCP_PIDS// /}" ]]; then
-      echo "提示：检测到升级前启动的 mcp_server.py 进程 (${STALE_MCP_PIDS})，如需加载新版 MCP 工具定义请重启对应宿主应用；守护进程与 CLI 修复已立即生效。"
+    if [[ -n "${STALE_MCP_DESC// /}" ]]; then
+      echo "提示：检测到升级前启动的 mcp_server.py 进程 (${STALE_MCP_DESC})，如需加载新版 MCP 工具定义请重启对应宿主应用；守护进程与 CLI 修复已立即生效。"
     else
       echo "✓ MCP 接口未变更，守护进程已热重启生效，无需重启宿主应用。"
     fi

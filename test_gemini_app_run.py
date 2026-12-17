@@ -3605,7 +3605,7 @@ function run(argv) {
         self.assertEqual(pref, ["sidebar.conversation.c_fresh"])
         self.assertIn("sidebar.conversation.c_stale", excl)
 
-    def _make_local_git_remote(self, tmp_path: Path, ver: str = "3.2.0") -> tuple[Path, Path]:
+    def _make_local_git_remote(self, tmp_path: Path, ver: str = "3.3.0") -> tuple[Path, Path]:
         import shutil
         repo_root = Path(__file__).resolve().parent
         work = tmp_path / "upstream-work"
@@ -3643,7 +3643,7 @@ function run(argv) {
             install_dir = home / ".local" / "share" / "geminidock"
             state_dir = tmp / "state"
             state_dir.mkdir()
-            _, bare = self._make_local_git_remote(tmp, ver="3.2.0")
+            _, bare = self._make_local_git_remote(tmp, ver="3.3.0")
 
             env = os.environ.copy()
             env["HOME"] = str(home)
@@ -3668,12 +3668,12 @@ function run(argv) {
                 env=env,
             )
             self.assertEqual(p1.returncode, 0, p1.stdout + "\n" + p1.stderr)
-            self.assertEqual((install_dir / "VERSION").read_text(encoding="utf-8").strip(), "3.2.0")
+            self.assertEqual((install_dir / "VERSION").read_text(encoding="utf-8").strip(), "3.3.0")
             self.assertTrue((install_dir / "fleet_engine.py").is_file())
             self.assertTrue((install_dir / "src" / ".git").is_dir())
             meta = json.loads((install_dir / ".install-meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["bootstrap_mode"], "pipe")
-            self.assertEqual(meta["version"], "3.2.0")
+            self.assertEqual(meta["version"], "3.3.0")
 
             mcp_mtime_1 = (install_dir / "mcp_server.py").stat().st_mtime
             time.sleep(0.05)
@@ -3769,7 +3769,7 @@ function run(argv) {
             agents_text = (home / ".codex" / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn("Keep me.", agents_text)
             self.assertEqual(agents_text.count("GEMINIDOCK_COMMANDS_BEGIN"), 1)
-            self.assertIn("GEMINIDOCK_COMMANDS_BEGIN v3.2.0", agents_text)
+            self.assertIn("GEMINIDOCK_COMMANDS_BEGIN v3.3.0", agents_text)
             self.assertNotIn("使用 Gemini App 当后台并行子代理", agents_text)
 
             toml_text = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
@@ -3788,7 +3788,7 @@ function run(argv) {
             state_dir = tmp / "state"
             state_dir.mkdir()
             (install_dir / "VERSION").write_text("3.0.0\n", encoding="utf-8")
-            _, bare = self._make_local_git_remote(tmp, ver="3.2.0")
+            _, bare = self._make_local_git_remote(tmp, ver="3.3.0")
 
             env = os.environ.copy()
             env["HOME"] = str(home)
@@ -3806,7 +3806,7 @@ function run(argv) {
             self.assertTrue(chk["ok"])
             self.assertFalse(chk["up_to_date"])
             self.assertEqual(chk["installed_version"], "3.0.0")
-            self.assertEqual(chk["remote_version"], "3.2.0")
+            self.assertEqual(chk["remote_version"], "3.3.0")
 
             p_up = subprocess.run(
                 [
@@ -3820,7 +3820,7 @@ function run(argv) {
             up = json.loads(p_up.stdout)
             self.assertTrue(up["ok"])
             self.assertEqual(up["old_version"], "3.0.0")
-            self.assertEqual(up["new_version"], "3.2.0")
+            self.assertEqual(up["new_version"], "3.3.0")
 
             p_ver = subprocess.run(
                 [sys.executable, str(home / ".local" / "bin" / "geminidock"), "version", "--json"],
@@ -3828,7 +3828,131 @@ function run(argv) {
             )
             self.assertEqual(p_ver.returncode, 0, p_ver.stderr)
             ver_obj = json.loads(p_ver.stdout)
-            self.assertEqual(ver_obj["version"], "3.2.0")
+            self.assertEqual(ver_obj["version"], "3.3.0")
+
+
+    def test_cli_clean_host_artifacts_rc_dedupe_stray_rules_and_deep_bak(self):
+        """geminidock clean --dry-run / --deep 清理错放 skill、__pycache__、重复 shell RC、误放规则与白名单 .bak，保留用户内容与第三方 .bak。"""
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            home = tmp / "home"
+            install_dir = home / ".local" / "share" / "geminidock"
+            state_dir = tmp / "state"
+            bin_dir = home / ".local" / "bin"
+            (install_dir / "__pycache__").mkdir(parents=True)
+            (install_dir / "__pycache__" / "foo.pyc").write_bytes(b"pyc")
+            (install_dir / "VERSION").write_text("3.3.0\n", encoding="utf-8")
+            state_dir.mkdir(parents=True)
+            bin_dir.mkdir(parents=True)
+
+            # Misplaced skill trap + legacy gemini-app-kit dir + broken symlink
+            (home / ".gemini" / "config" / "skills" / "gemini-app").mkdir(parents=True)
+            (home / ".gemini" / "config" / "skills" / "gemini-app" / "SKILL.md").write_text("trap", encoding="utf-8")
+            legacy_kit = home / ".local" / "share" / "gemini-app-kit"
+            legacy_kit.mkdir(parents=True)
+            (bin_dir / "geminidock-old").symlink_to(legacy_kit / "gemini-app-run")
+
+            # Duplicate PATH & legacy gemini-app-kit shortcuts in .zshrc
+            zshrc = home / ".zshrc"
+            zshrc.write_text(
+                "# user init\n"
+                "# GeminiDock\n"
+                'export PATH="$HOME/.local/bin:$PATH"\n'
+                "# GeminiDock\n"
+                'export PATH="/Users/test/.local/bin:$PATH"\n'
+                "[ -f ~/.local/share/gemini-app-kit/scripts/shell-shortcuts.sh ] && source ~/.local/share/gemini-app-kit/scripts/shell-shortcuts.sh\n"
+                "[ -f ~/.local/share/geminidock/scripts/shell-shortcuts.sh ] && source ~/.local/share/geminidock/scripts/shell-shortcuts.sh\n",
+                encoding="utf-8",
+            )
+
+            # Stray rule file with user content + GeminiDock block
+            (home / ".claude").mkdir(parents=True)
+            stray_claude = home / ".claude" / "CLAUDE.md"
+            stray_claude.write_text(
+                "# My Personal Claude Rules\nAlways write tests.\n\n"
+                "<!-- GEMINIDOCK_COMMANDS_BEGIN v2.3.0 -->\nold block\n<!-- GEMINIDOCK_COMMANDS_END -->\n",
+                encoding="utf-8",
+            )
+
+            # Whitelisted .bak vs non-whitelisted 3rd-party .bak
+            (home / ".codex").mkdir(parents=True)
+            wl_bak = home / ".codex" / "config.toml.bak"
+            wl_bak.write_text("old", encoding="utf-8")
+            (home / ".clavue").mkdir(parents=True)
+            third_party_bak = home / ".clavue" / ".clavue.json.bak.pre-v7"
+            third_party_bak.write_text("keep", encoding="utf-8")
+
+            # Offline pool with a stale slot & legacy unscoped slot
+            mount_dir = tmp / "dev"
+            mount_dir.mkdir()
+            (state_dir / "conv_pool.json").write_text(
+                json.dumps({
+                    "conversations": {
+                        "sidebar.conversation.c_old_dirty": {
+                            "mount_dir": str(mount_dir.resolve()),
+                            "status": "idle",
+                            "busy_pid": 0,
+                            "turns": 3,
+                            "last_done": True,
+                            "last_outcome": "done",
+                        },
+                        "sidebar.conversation.c_clean_ok": {
+                            "mount_dir": str(mount_dir.resolve()),
+                            "status": "idle",
+                            "busy_pid": 0,
+                            "turns": 0,
+                            "last_done": True,
+                            "last_outcome": "done",
+                        },
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            env = os.environ.copy()
+            env["HOME"] = str(home)
+            env["GEMINI_APP_RUN_STATE_DIR"] = str(state_dir)
+            env["GEMINIDOCK_DIR"] = str(install_dir)
+            env["GEMINI_APP_RUN_USE_DAEMON"] = "0"
+            env["GEMINI_APP_RUN_SKIP_PROCESS_REAP"] = "1"
+
+            # 1. Dry-run makes zero changes
+            p_dry = subprocess.run(
+                [sys.executable, str(CLI_BIN), "clean", "--dry-run", "--deep", "--no-agents", "--no-optimize", "--json"],
+                text=True, capture_output=True, env=env,
+            )
+            self.assertEqual(p_dry.returncode, 0, p_dry.stderr)
+            dry_obj = json.loads(p_dry.stdout)
+            self.assertTrue(dry_obj["ok"])
+            self.assertTrue(dry_obj["dry_run"])
+            self.assertTrue((home / ".gemini" / "config" / "skills" / "gemini-app").exists())
+            self.assertTrue(wl_bak.exists())
+
+            # 2. Real deep clean removes all pollution & preserves user content
+            p_real = subprocess.run(
+                [sys.executable, str(CLI_BIN), "clean", "--deep", "--no-agents", "--no-optimize", "--json"],
+                text=True, capture_output=True, env=env,
+            )
+            self.assertEqual(p_real.returncode, 0, p_real.stderr)
+            rep = json.loads(p_real.stdout)
+            self.assertTrue(rep["ok"])
+            self.assertFalse((home / ".gemini" / "config" / "skills" / "gemini-app").exists())
+            self.assertFalse((install_dir / "__pycache__").exists())
+            self.assertFalse(legacy_kit.exists())
+            self.assertFalse(wl_bak.exists())
+            self.assertTrue(third_party_bak.exists())
+
+            rc_txt = zshrc.read_text(encoding="utf-8")
+            self.assertEqual(rc_txt.count(".local/bin"), 1)
+            self.assertEqual(sum(1 for ln in rc_txt.splitlines() if "shell-shortcuts.sh" in ln), 1)
+            self.assertNotIn("gemini-app-kit", rc_txt)
+
+            claude_txt = stray_claude.read_text(encoding="utf-8")
+            self.assertIn("Always write tests.", claude_txt)
+            self.assertNotIn("GEMINIDOCK_COMMANDS_BEGIN", claude_txt)
+
+            pool_after = json.loads((state_dir / "conv_pool.json").read_text(encoding="utf-8"))["conversations"]
+            self.assertEqual(set(pool_after.keys()), {"sidebar.conversation.c_clean_ok"})
 
 
 if __name__ == "__main__":

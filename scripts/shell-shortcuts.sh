@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GeminiDock v3.2.0 终端快捷命令（兼容 Bash 3.2+ 与 zsh）
+# GeminiDock v3.3.0 终端快捷命令（兼容 Bash 3.2+ 与 zsh）
 # 用法：在 ~/.zshrc 或 ~/.bashrc 中添加：
 #   [ -f ~/.local/share/geminidock/scripts/shell-shortcuts.sh ] && source ~/.local/share/geminidock/scripts/shell-shortcuts.sh
 
@@ -152,14 +152,24 @@ gfleet() {
   fi
 }
 
-# 一键自愈：gfix [父目录]
-gfix() {
-  local bin dir
+# 一键清理历史污染与自愈优化：gclean [--dry-run] [--deep] [--no-optimize]
+gclean() {
+  local bin
   bin="$(_geminidock_bin)"
-  dir="${1:-$(pwd)}"
-  "${bin}" release-slot --all-failed
-  "${bin}" prepare-pool --dir "${dir}" --count 2 --rotate-stale
-  "${bin}" gc
+  "${bin}" clean "$@"
+}
+
+# 一键自愈：gfix [父目录或 clean 参数]
+gfix() {
+  local bin
+  bin="$(_geminidock_bin)"
+  if [ "$#" -ge 1 ] && [ "${1#-}" = "${1}" ] && [ -d "${1}" ]; then
+    local target_dir="${1}"
+    shift
+    "${bin}" clean --dir "${target_dir}" "$@"
+  else
+    "${bin}" clean "$@"
+  fi
 }
 
 # 查看状态：gs

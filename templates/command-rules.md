@@ -1,5 +1,5 @@
-<!-- GEMINIDOCK_COMMANDS_BEGIN v3.2.0 -->
-# GeminiDock 命令式前缀路由规则 (v3.2.0)
+<!-- GEMINIDOCK_COMMANDS_BEGIN v3.3.0 -->
+# GeminiDock 命令式前缀路由规则 (v3.3.0)
 
 > **核心原则：仅命令式触发，零静默干扰；质量绝对优先，发挥 Gemini.app 全部能力**
 > 普通对话**绝不**自动调用 `gemini-app` MCP，也不会在 Gemini.app 离线/锁屏时干扰主线工作。
@@ -24,8 +24,8 @@
 2. **宿主机统一验收与自动修复**：
    - 单路可写任务可直接传 `verify_cmd` 与 `max_repair_turns=2`；多路同仓 `shared` 并发时，由宿主 Agent 在全部 lane 落盘后运行全套集成测试（或在 `fleet` 顶层传 `verify_cmd` 做集成验收），确保不出现半成品误判；`git commit/push`、`gh`、`ssh` 仍留在宿主 Agent 执行。
 3. **只用异步通道 + 零轮询回收**：一律使用 `gemini-app` MCP 的 `submit`（不要用同步阻塞 `dispatch`），拿到 `task_id`/`fleet_id` 后使用 `wait(task_id=..., wait_mode="until_done", max_wait_sec=45)` 或 `wait_any(task_ids=[...], wait_all=true)`；在支持后台命令的宿主中也可直接运行 `geminidock wait <task_id...> --all --timeout 1800` 或 `geminidock fleet --spec ...`。
-4. **最强模型 + 洁净上下文 + 一条命令升级**：`v3.2.0` 已默认启用「全任务默认 `strongest`（优先 **Neon xhigh** / `Neon 超高` / `Neon 高`，限额冷却自动绕行 Carbon）」「跨项目自动避开旧槽污染」「`shared` 并发互不误删」「180s 智能空结果提醒」——`wait` 终态会直接返回 `changed_files` / `diff_stat` / `verify_ok` / `scope_violations` / `followup_recommended`；后续升级 GeminiDock 只需运行 `geminidock upgrade`。
-5. **顶层父目录暖槽优先 & 坏槽先自愈**：优先复用已连接顶层父目录（如 `~/dev`）的暖槽，**禁止动辄要求用户逐个子项目手工新建零散会话**；若遇残留异常槽位，先用 `release_slot(conv_id="all_failed")` 或 `prepare_pool(dir="<父目录>", count=3, rotate_stale=true)` 自愈。
+4. **最强模型 + 洁净上下文 + 一键纯净升级**：`v3.3.0` 已默认启用「全任务默认 `strongest`（优先 **Neon xhigh** / `Neon 超高` / `Neon 高`，限额冷却自动绕行 Carbon）」「跨项目自动避开旧槽污染」「`shared` 并发互不误删」「180s 智能空结果提醒」「升级自动纯净清理（`geminidock upgrade` 与 `geminidock clean` / `gclean` 自动清脏槽、孤儿工作区、误放规则、重复 PATH、重置旧指标并校准 `Neon xhigh` + 补齐全新 `turns=0` 暖槽）」——`wait` 终态会直接返回 `changed_files` / `diff_stat` / `verify_ok` / `scope_violations` / `followup_recommended`。
+5. **顶层父目录暖槽优先 & 坏槽一键自愈**：优先复用已连接顶层父目录（如 `~/dev`）的暖槽，**禁止动辄要求用户逐个子项目手工新建零散会话**；若遇残留异常槽位或历史污染，运行 `geminidock clean`（或 `release_slot(conv_id="all_failed")` + `prepare_pool(dir="<父目录>", count=3, rotate_stale=true)`）即可一键自愈。
 6. **排队透明反馈与中途纠偏**：若 `submit` 返回 `status="queued"`，立即告知用户 `task_id`、`queue_position` 与 `queue_reason`，再继续 `wait` 等待队列自动调度完成；方向跑偏用 `steer` 纠偏或 `cancel` 立即释槽。
 7. **失败不静默吞错**：若遇锁屏（`screen_locked`）、未授权父目录或输入框草稿阻塞，直接如实汇报错误、`pool_status` 诊断与对应单行修复命令（如 `geminidock connect-folder --dir <父目录>` / `doctor.sh`），绝不假装 Gemini.app 已执行。
 <!-- GEMINIDOCK_COMMANDS_END -->

@@ -16,6 +16,18 @@
 
 ---
 
+## v3.3.0 一键纯净升级与历史污染彻底清除
+
+- **升级即净化（`geminidock upgrade` / `install.sh` 默认自动清理优化）**：每次升级自动完成 6 维历史错误清理，绝不把旧版脏状态带入新版本：
+  1. **会话池净化**：自动剔除 `stale` 老化槽、失败/冷却/错配槽、跨机槽、失效路径槽、嵌套子目录重复槽，以及 v3.2 之前未记录 `last_project_dir` 的跨项目污染脏槽（严格保留活跃 `busy` 槽）；
+  2. **工作区与临时状态清理**：清除孤儿 `.geminidock-workspaces/` APFS CoW 克隆（保留活跃 fleet）、过期/损坏 `tasks/*.json`、临时 `.tmp` / `draft-backup-*` / 死进程 `lock_queue/*`，并重置陈旧 `helper_metrics.jsonl` / `lock_hold.jsonl` 与冷却缓存；
+  3. **宿主规则与环境去重**：清理错放 `~/.gemini/config/skills/gemini-app`、非规范路径（`~/.gemini/GEMINI.md`、`~/.claude/CLAUDE.md`、`~/.cursorrules`、`~/.grok/GROK.md`）残留 GeminiDock 片段、`__pycache__`、失效/旧 `gemini-app-kit` 软链，并自动去重 `~/.zshrc` 等 shell 配置中的重复 PATH 与快捷脚本行；
+  4. **安全实时优化（仅空闲、未锁屏、无草稿时）**：自动将 Gemini.app 模型校准为 `strongest`（**Neon xhigh** 优先），并在最宽已授权父目录（如 `~/dev`）补齐全新 `turns=0` 暖槽；
+  5. **精准宿主机提示**：若发现升级前启动的 `mcp_server.py` 进程，直接精确报出所属宿主应用名（如 `Cursor.app`）。
+- **独立一键清理命令 `geminidock clean`（别名 `doctor-fix` / `repair`，快捷命令 `gclean` / `gfix`）**：随时支持 `geminidock clean --dry-run` 预览、`geminidock clean --deep` 深度清理（含白名单 `.bak` 与旧安装目录 `~/.local/share/gemini-app-kit`）、`--no-optimize` 仅清理不触碰 Gemini.app 与 `--json` 结构化输出。
+
+---
+
 ## v3.2.0 最高质量工程引擎（默认 Neon xhigh 编码 / 并发防互删 / 跨项目洁净新槽）
 
 - **全任务默认最强模型（`strongest` -> **Neon xhigh** 优先）**：修复 `g:` / `implement` 此前静默使用低档位或 `Carbon` 排在 `Neon` 之前的问题；`ax_helper.swift` 现已完整识别并优先选中 `Neon xhigh` / `Neon 超高` / `Neon 高` / `Neon` 最高思考等级（限额冷却自动路由 Carbon 最高档）；去掉“坚持最小改动”与错误 `research` 分类，要求完整高质量实现，严禁留 TODO/占位/空壳。

@@ -157,6 +157,28 @@ PY
   echo "✓ 已安装命令前缀规则: ${dest}"
 }
 
+clean_stray_rule_file() {
+  local stray="$1"
+  if [[ "$DRY_RUN" -eq 1 || ! -f "$stray" ]]; then
+    return 0
+  fi
+  "$PYTHON_BIN" - "$stray" <<'PY'
+import re, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+raw = p.read_text(encoding="utf-8", errors="replace")
+block_re = re.compile(r"(?ms)<!--\s*GEMINIDOCK_COMMANDS_BEGIN.*?<!--\s*GEMINIDOCK_COMMANDS_END\s*-->\s*")
+legacy_re = re.compile(
+    r"(?ms)^## 使用 Gemini App 当后台并行子代理[^\n]*\n(?:(?!^##\s)(?!<!--\s*GEMINIDOCK_COMMANDS_BEGIN).*\n?)*"
+)
+updated = legacy_re.sub("", block_re.sub("", raw))
+if updated != raw:
+    updated = re.sub(r"\n{3,}", "\n\n", updated).strip()
+    p.write_text((updated + "\n") if updated else "", encoding="utf-8")
+PY
+}
+
 install_shared_skill() {
   local dest="$HOME/.agents/skills/gemini-app"
   local legacy_skill="$HOME/.gemini/config/skills/gemini-app"
@@ -208,6 +230,7 @@ if new_text != old_text:
 PY
   echo "✓ 已写入 Antigravity MCP: ${cfg}（重启 Antigravity 生效）"
   install_command_rules_block "$HOME/.gemini/config/AGENTS.md"
+  clean_stray_rule_file "$HOME/.gemini/GEMINI.md"
 }
 
 setup_codex() {
@@ -296,6 +319,7 @@ setup_claude() {
     echo "  claude mcp add -s user gemini-app -- $PYTHON_BIN $MCP_SERVER_PATH"
   fi
   install_command_rules_block "$HOME/.claude/rules/geminidock-commands.md"
+  clean_stray_rule_file "$HOME/.claude/CLAUDE.md"
 }
 
 setup_cursor() {

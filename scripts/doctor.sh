@@ -79,6 +79,10 @@ PY
   fi
 fi
 
+if [[ -d "$HOME/.local/share/gemini-app-kit" && "$INSTALL_DIR" != "$HOME/.local/share/gemini-app-kit" ]]; then
+  warn "检测到旧版安装目录 ~/.local/share/gemini-app-kit（建议运行 geminidock clean --deep 清理）"
+fi
+
 if [[ -L "$HOME/.local/bin/geminidock" && -L "$HOME/.local/bin/gemini-app-run" ]]; then
   ok "CLI 软链就绪: geminidock & gemini-app-run (~/.local/bin)"
 elif [[ -L "$HOME/.local/bin/gemini-app-run" ]]; then
@@ -244,9 +248,38 @@ if isinstance(h, dict) and h.get("ok"):
     stale_cnt = int(ps.get("stale") or 0)
     failed_cnt = int(ps.get("failed_or_cooldown") or 0)
     if failed_cnt > 0:
-        print(f"  [WARN] 检测到 {failed_cnt} 个失败/冷却/错配槽位，建议先运行: geminidock release-slot --all-failed")
+        print(f"  [WARN] 检测到 {failed_cnt} 个失败/冷却/错配槽位，建议运行: geminidock clean")
     if stale_cnt > 0:
-        print(f"  [WARN] 检测到 {stale_cnt} 个老化槽位 (stale)，建议运行: geminidock prepare-pool --dir <已连父目录> --count 2 --rotate-stale && geminidock gc")
+        print(f"  [WARN] 检测到 {stale_cnt} 个老化槽位 (stale)，建议运行: geminidock clean")
+    try:
+        pool_res = DaemonClient().call("pool_status", {}, timeout_sec=3.0)
+    except Exception:
+        pool_res = {}
+    if isinstance(pool_res, dict):
+        import os
+        from pathlib import Path
+        legacy_unscoped = 0
+        ws_orphans = 0
+        seen_mounts = set()
+        for _cid, entry in (pool_res.get("conversations") or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            if int(entry.get("turns") or 0) > 0 and not str(entry.get("last_project_dir") or "").strip():
+                legacy_unscoped += 1
+            mdir = str(entry.get("mount_dir") or "").strip()
+            if mdir:
+                seen_mounts.add(os.path.realpath(mdir))
+        for cf in (h.get("connected_folders") or []):
+            if cf:
+                seen_mounts.add(os.path.realpath(str(cf)))
+        for mp in seen_mounts:
+            ws = Path(mp) / ".geminidock-workspaces"
+            if ws.is_dir():
+                ws_orphans += sum(1 for x in ws.iterdir() if x.is_dir())
+        if legacy_unscoped > 0:
+            print(f"  [WARN] 检测到 {legacy_unscoped} 个跨项目历史未标记脏槽，建议运行: geminidock clean")
+        if ws_orphans > 0 and not (h.get("active_tasks") or []):
+            print(f"  [WARN] 检测到 {ws_orphans} 个残留 .geminidock-workspaces 临时工作区，建议运行: geminidock clean")
 PY
 fi
 
@@ -338,37 +371,61 @@ fi
 
 if [[ -f "$INSTALL_DIR/mcp_server.py" ]]; then
   python3 - "$INSTALL_DIR/mcp_server.py" <<'PY' || true
-import subprocess, sys
+import datetime, os, re, subprocess, sys
 from pathlib import Path
 mcp_path = Path(sys.argv[1])
 if not mcp_path.is_file():
     sys.exit(0)
 mtime = mcp_path.stat().st_mtime
 p = subprocess.run(["ps", "-eo", "pid=,ppid=,lstart=,args="], capture_output=True, text=True, timeout=5)
-stale_pids = []
-orphan_pids = []
-import datetime
+pid_map = {}
+rows = []
 for ln in p.stdout.splitlines():
-    if "mcp_server.py" not in ln:
-        continue
     parts = ln.strip().split(None, 7)
     if len(parts) < 8:
         continue
-    pid, ppid = parts[0], parts[1]
-    lstart_str = " ".join(parts[2:7])
+    pid, ppid, lstart_str, args_str = parts[0], parts[1], " ".join(parts[2:7]), parts[7]
+    pid_map[pid] = (ppid, args_str)
+    rows.append((pid, ppid, lstart_str, args_str))
+
+def resolve_app(ppid):
+    cur = ppid
+    apps, agents, seen = [], [], set()
+    for _ in range(8):
+        if not cur or cur in ("0", "1") or cur in seen or cur not in pid_map:
+            break
+        seen.add(cur)
+        nppid, cmd = pid_map[cur]
+        m = re.search(r"/([^/]+\.app)/", cmd)
+        if m and m.group(1) not in apps:
+            apps.append(m.group(1))
+        else:
+            head = os.path.basename((cmd.split() or [""])[0])
+            if head in ("agy", "codex", "claude", "grok-agents", "clavue", "clavue-go") and head not in agents:
+                agents.append(head)
+        cur = nppid
+    if agents and apps:
+        return f"{agents[0]} ({apps[0]})"
+    return apps[0] if apps else (agents[0] if agents else "unknown")
+
+stale_desc = []
+orphan_pids = []
+for pid, ppid, lstart_str, args_str in rows:
+    if str(mcp_path) not in args_str and "mcp_server.py" not in args_str:
+        continue
     if ppid == "1":
         orphan_pids.append(pid)
     try:
         dt = datetime.datetime.strptime(lstart_str, "%a %b %d %H:%M:%S %Y")
         if dt.timestamp() < mtime - 2.0:
-            stale_pids.append(pid)
+            stale_desc.append(f"{pid}({resolve_app(ppid)})")
     except Exception:
         pass
 if orphan_pids:
-    print(f"  [WARN] 检测到孤儿 mcp_server.py 进程 (PPID=1): PID={','.join(orphan_pids)}（建议清理）")
-if stale_pids:
-    print(f"  [WARN] 检测到升级前滞留的旧版 mcp_server.py 进程: PID={','.join(stale_pids)}（请重启对应宿主应用以加载新版 12 工具）")
-if not orphan_pids and not stale_pids:
+    print(f"  [WARN] 检测到孤儿 mcp_server.py 进程 (PPID=1): PID={','.join(orphan_pids)}（运行 geminidock clean 自动清理）")
+if stale_desc:
+    print(f"  [WARN] 检测到升级前滞留的旧版 mcp_server.py 进程: {', '.join(stale_desc)}（请重启对应宿主应用以加载新版 12 工具）")
+if not orphan_pids and not stale_desc:
     print("  [OK]   未发现滞留旧版或孤儿 mcp_server.py 进程")
 PY
 fi
@@ -415,6 +472,16 @@ if [[ "$RULES_FOUND" -gt 0 ]]; then
   fi
 else
   warn "尚未在任何宿主全局规则中安装命令前缀规则（运行 bash scripts/setup-agent.sh --agent all）"
+fi
+
+STRAY_RULES=""
+for sf in "$HOME/.gemini/GEMINI.md" "$HOME/.claude/CLAUDE.md" "$HOME/.cursorrules" "$HOME/.grok/GROK.md"; do
+  if [[ -f "$sf" ]] && grep -qE "GEMINIDOCK_COMMANDS_BEGIN|使用 Gemini App 当后台并行子代理" "$sf" 2>/dev/null; then
+    STRAY_RULES="${STRAY_RULES} ${sf}"
+  fi
+done
+if [[ -n "${STRAY_RULES// /}" ]]; then
+  warn "检测到非规范位置残留 GeminiDock 规则块:${STRAY_RULES}（运行 geminidock clean 自动清理）"
 fi
 
 echo ""

@@ -38,6 +38,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from fleet_engine import (  # noqa: E402
     FleetOrchestrator,
+    _sanitize_slug,
     audit_write_scope,
     normalize_write_scope,
     run_host_verify,
@@ -111,7 +112,7 @@ def _read_daemon_version() -> str:
                 return v
     except OSError:
         pass
-    return "3.2.0"
+    return "3.3.0"
 
 
 DAEMON_VERSION = _read_daemon_version()
@@ -2350,6 +2351,408 @@ class GeminiDockDaemon:
             "dirs": removed_dirs[:50],
         }
 
+    def _clean_state(self, params: dict[str, Any]) -> dict[str, Any]:
+        dry_run = bool(params.get("dry_run", False))
+        deep = bool(params.get("deep", False))
+        raw_keep_days = params.get("keep_days")
+        if raw_keep_days is None:
+            keep_days = 1.0 if deep else 3.0
+        else:
+            keep_days = max(0.0, float(raw_keep_days))
+        target_dir = str(params.get("dir") or "").strip()
+        purge_legacy_slots = bool(params.get("purge_legacy_slots", True))
+        prune_nested_mounts = bool(params.get("prune_nested_mounts", True))
+        reset_metrics = bool(params.get("reset_metrics", True))
+        optimize_live = bool(params.get("optimize_live", True))
+        warm_slots = max(0, min(6, int(params.get("warm_slots") if params.get("warm_slots") is not None else 2)))
+        target_model = str(params.get("target_model") if params.get("target_model") is not None else "strongest").strip()
+
+        warnings: list[str] = []
+        now = time.time()
+
+        # Sub-phase A: Reset stale caches & resolve mount topology
+        if reset_metrics and not dry_run:
+            self._model_cooldown_until.clear()
+            self._backup_size_cache.clear()
+            self._resolve_mount_cache.clear()
+            self._check_cache = None
+            self._last_model_info = {}
+            self._last_model_ts = 0.0
+
+        chk_code, chk = self._check_cached()
+        raw_connected = chk.get("connected_folders") if isinstance(chk, dict) else None
+        connected_folders: list[str] = []
+        seen_cf: set[str] = set()
+        for cf in (raw_connected or []):
+            if not cf:
+                continue
+            rc = os.path.realpath(str(cf))
+            if os.path.isdir(rc) and rc not in seen_cf:
+                seen_cf.add(rc)
+                connected_folders.append(rc)
+
+        top_mounts: list[str] = []
+        nested_connected_folders: list[dict[str, str]] = []
+        for c in sorted(connected_folders, key=len):
+            parent_match = next(
+                (p for p in top_mounts if p != c and _is_path_under(c, p)),
+                None,
+            )
+            if parent_match:
+                nested_connected_folders.append({"parent": parent_match, "child": c})
+            else:
+                top_mounts.append(c)
+
+        # Sub-phase B: Purify conv_pool.json
+        removed_slots: list[dict[str, Any]] = []
+        kept_mounts: set[str] = set()
+        with self._locked_pool() as pool:
+            pool_changed = self._reap_dead_leases_unlocked(pool)
+            convs = pool.get("conversations", {})
+            if not isinstance(convs, dict):
+                convs = {}
+                pool["conversations"] = convs
+                pool_changed = True
+            for cid in list(convs.keys()):
+                entry = convs.get(cid)
+                if not isinstance(entry, dict):
+                    removed_slots.append({"conv_id": cid, "reason": "corrupt_entry"})
+                    if not dry_run:
+                        del convs[cid]
+                        pool_changed = True
+                    continue
+
+                bpid = int(entry.get("busy_pid") or 0)
+                if entry.get("status") == "busy" and _pid_alive(bpid):
+                    if bpid == os.getpid():
+                        tid = str(entry.get("task_id") or "")
+                        with self._tasks_lock:
+                            rec = self._tasks.get(tid)
+                        if rec is not None and rec.status not in ("done", "failed", "cancelled", "timeout"):
+                            if entry.get("mount_dir"):
+                                kept_mounts.add(os.path.realpath(str(entry["mount_dir"])))
+                            continue
+                    else:
+                        if entry.get("mount_dir"):
+                            kept_mounts.add(os.path.realpath(str(entry["mount_dir"])))
+                        continue
+
+                reason = ""
+                entry_mid = sanitize_machine_id(str(entry.get("machine_id") or ""))
+                raw_mount = str(entry.get("mount_dir") or "").strip()
+                emount = os.path.realpath(raw_mount) if raw_mount else ""
+                is_stale, stale_reason, _mb = self._slot_stale_info(cid, entry)
+                last_done = entry.get("last_done")
+                last_outcome = str(entry.get("last_outcome") or "")
+                turns_val = int(entry.get("turns") or 0)
+                last_proj = str(entry.get("last_project_dir") or "").strip()
+
+                if entry_mid and self.machine_id and entry_mid != self.machine_id:
+                    reason = "foreign_machine"
+                elif not emount or not os.path.isdir(emount):
+                    reason = "missing_mount_dir"
+                elif is_stale:
+                    reason = f"stale:{stale_reason or 'limit'}"
+                elif last_done is False or (last_outcome and last_outcome != "done"):
+                    reason = f"failed_or_cooldown:{last_outcome or 'failed'}"
+                elif prune_nested_mounts and any(emount != tm and _is_path_under(emount, tm) for tm in top_mounts):
+                    reason = "nested_child_mount"
+                elif purge_legacy_slots and turns_val > 0 and not last_proj:
+                    reason = "legacy_unscoped_slot"
+
+                if reason:
+                    removed_slots.append({"conv_id": cid, "mount_dir": emount, "turns": turns_val, "reason": reason})
+                    if not dry_run:
+                        del convs[cid]
+                        pool_changed = True
+                elif emount:
+                    kept_mounts.add(emount)
+
+            if not dry_run and pool_changed:
+                self._save_pool_unlocked(pool)
+        if not dry_run and removed_slots:
+            self._bump_pool_version()
+
+        # Sub-phase C: Clean orphan .geminidock-workspaces/
+        active_fleet_slugs: set[str] = set()
+        with self.fleet._lock:
+            for fid, frec in self.fleet._fleets.items():
+                if frec.status not in ("done", "failed", "cancelled"):
+                    active_fleet_slugs.add(fid)
+                    active_fleet_slugs.add(_sanitize_slug(fid))
+
+        scan_bases: set[Path] = set()
+        for mp in list(connected_folders) + list(kept_mounts):
+            p = Path(mp)
+            if p.is_dir():
+                scan_bases.add(p)
+        if target_dir:
+            tp = Path(target_dir).expanduser().resolve()
+            if tp.is_dir():
+                scan_bases.add(tp)
+
+        cleaned_workspaces: list[str] = []
+        for base in sorted(scan_bases):
+            ws_root = base / ".geminidock-workspaces"
+            if not ws_root.is_dir():
+                continue
+            for sub in sorted(ws_root.iterdir()):
+                if not sub.is_dir():
+                    continue
+                if sub.name in active_fleet_slugs:
+                    continue
+                cleaned_workspaces.append(str(sub))
+                if not dry_run:
+                    shutil.rmtree(sub, ignore_errors=True)
+
+        # Sub-phase D: Clean expired/corrupt task files, task dirs, temp/corrupt state files, and stale metrics
+        gc_res = self._gc_state(keep_days=keep_days, target_dir=target_dir, dry_run=dry_run)
+        removed_task_files = int(gc_res.get("removed_task_files") or 0)
+        removed_task_dirs = int(gc_res.get("removed_task_dirs") or 0)
+        counted_dirs = {os.path.realpath(d) for d in (gc_res.get("dirs") or [])}
+
+        with self._tasks_lock:
+            active_task_ids = {
+                tid for tid, r in self._tasks.items()
+                if r.status in ("running", "queued", "pending")
+            }
+
+        cutoff = now - max(0.0, keep_days) * 86400.0
+        for base in sorted(scan_bases):
+            td_root = base / ".geminidock-tasks"
+            if not td_root.is_dir():
+                continue
+            for sub in sorted(td_root.iterdir()):
+                if not sub.is_dir() or sub.name in active_task_ids:
+                    continue
+                if os.path.realpath(str(sub)) in counted_dirs:
+                    continue
+                try:
+                    if sub.stat().st_mtime < cutoff:
+                        removed_task_dirs += 1
+                        if not dry_run:
+                            shutil.rmtree(sub, ignore_errors=True)
+                except OSError:
+                    pass
+
+        if self.tasks_dir.is_dir():
+            for tf in sorted(self.tasks_dir.iterdir()):
+                if not tf.is_file():
+                    continue
+                if tf.suffix == ".tmp":
+                    if not dry_run:
+                        try:
+                            tf.unlink()
+                        except OSError:
+                            pass
+                    removed_task_files += 1
+                    continue
+                if tf.suffix == ".json":
+                    try:
+                        json.loads(tf.read_text(encoding="utf-8"))
+                    except Exception:
+                        removed_task_files += 1
+                        if not dry_run:
+                            try:
+                                tf.unlink()
+                            except OSError:
+                                pass
+
+        cleaned_state_files: list[str] = []
+        if self.state_dir.is_dir():
+            for item in sorted(self.state_dir.iterdir()):
+                name = item.name
+                if not item.is_file():
+                    continue
+                is_corrupt_bak = name.startswith("conv_pool.json.corrupt.")
+                is_temp = name.endswith(".tmp") or name.startswith("draft-backup-")
+                if is_temp:
+                    cleaned_state_files.append(str(item))
+                    if not dry_run:
+                        try:
+                            item.unlink()
+                        except OSError:
+                            pass
+                elif is_corrupt_bak:
+                    try:
+                        age_sec = now - item.stat().st_mtime
+                    except OSError:
+                        age_sec = 0.0
+                    if deep or age_sec >= 86400.0:
+                        cleaned_state_files.append(str(item))
+                        if not dry_run:
+                            try:
+                                item.unlink()
+                            except OSError:
+                                pass
+
+            lq_dir = self.state_dir / "lock_queue"
+            if lq_dir.is_dir():
+                for qf in sorted(lq_dir.iterdir()):
+                    if not qf.is_file():
+                        continue
+                    stale_ticket = False
+                    pid_m = re.search(r"(\d+)", qf.name)
+                    if pid_m:
+                        try:
+                            if not _pid_alive(int(pid_m.group(1))):
+                                stale_ticket = True
+                        except ValueError:
+                            pass
+                    if not stale_ticket:
+                        try:
+                            if (now - qf.stat().st_mtime) >= 300.0:
+                                stale_ticket = True
+                        except OSError:
+                            stale_ticket = True
+                    if stale_ticket:
+                        cleaned_state_files.append(str(qf))
+                        if not dry_run:
+                            try:
+                                qf.unlink()
+                            except OSError:
+                                pass
+
+        metrics_reset: list[str] = []
+        if reset_metrics and self.state_dir.is_dir():
+            for mf_name in ("helper_metrics.jsonl", "lock_hold.jsonl"):
+                mf = self.state_dir / mf_name
+                if mf.is_file():
+                    metrics_reset.append(mf_name)
+                    if not dry_run:
+                        try:
+                            mf.unlink()
+                        except OSError:
+                            pass
+            ah = self.state_dir / "app_health.json"
+            if ah.is_file():
+                ah_bad = False
+                try:
+                    json.loads(ah.read_text(encoding="utf-8"))
+                except Exception:
+                    ah_bad = True
+                if deep or ah_bad:
+                    metrics_reset.append("app_health.json")
+                    if not dry_run:
+                        try:
+                            ah.unlink()
+                        except OSError:
+                            pass
+
+        # Sub-phase E: Safe live optimization (only when idle, unlocked, and no composer draft)
+        model_optimized: dict[str, Any] | None = None
+        replenished_slots: list[dict[str, Any]] = []
+        optimize_skipped_reason = ""
+        if optimize_live and not dry_run:
+            if os.environ.get("FAKE_HELPER_LOG") and os.environ.get("GEMINI_DOCK_ALLOW_LIVE_OPTIMIZE") != "1":
+                optimize_skipped_reason = "fake_helper_env"
+            else:
+                with self._tasks_lock:
+                    has_active = any(r.status in ("running", "queued", "pending") for r in self._tasks.values())
+                if has_active:
+                    optimize_skipped_reason = "active_tasks_running"
+                else:
+                    live_code, live_chk = self.ax.call(["check"], priority=PRIORITY_URGENT, timeout_sec=10.0)
+                    if live_code != 0 or not isinstance(live_chk, dict) or not live_chk.get("ok"):
+                        optimize_skipped_reason = "check_failed"
+                    elif not live_chk.get("gemini_running"):
+                        optimize_skipped_reason = "gemini_not_running"
+                    elif not live_chk.get("trusted"):
+                        optimize_skipped_reason = "not_trusted"
+                    elif live_chk.get("screen_locked"):
+                        optimize_skipped_reason = "screen_locked"
+                    else:
+                        d_code, d_data = self.ax.call(["composer-ready"], priority=PRIORITY_POLL, timeout_sec=5.0)
+                        if d_code != 0 or not isinstance(d_data, dict) or not d_data.get("composer_ready"):
+                            optimize_skipped_reason = "composer_not_ready"
+                        elif d_data.get("composer_has_draft"):
+                            optimize_skipped_reason = "composer_has_draft"
+                        else:
+                            if target_model and target_model.lower() not in ("keep", "none"):
+                                _rm_c, rm_before = self.ax.call(["read-model"], priority=PRIORITY_URGENT, timeout_sec=8.0)
+                                before_name = str(rm_before.get("model_name") or "") if isinstance(rm_before, dict) else ""
+                                s_code, s_res = self.ax.call(
+                                    ["set-model", "--model", target_model],
+                                    priority=PRIORITY_DISPATCH,
+                                    timeout_sec=25.0,
+                                )
+                                after_name = str(s_res.get("model_name") or "") if isinstance(s_res, dict) else ""
+                                after_tier = str(s_res.get("model_tier") or "") if isinstance(s_res, dict) else ""
+                                if s_code == 0 and isinstance(s_res, dict) and s_res.get("ok") and after_name:
+                                    self._last_model_info = {"model_name": after_name, "model_tier": after_tier}
+                                    self._last_model_ts = time.time()
+                                model_optimized = {
+                                    "ok": bool(s_code == 0 and isinstance(s_res, dict) and s_res.get("ok")),
+                                    "requested": target_model,
+                                    "before": before_name,
+                                    "after": after_name,
+                                    "switched": bool(s_res.get("model_switched")) if isinstance(s_res, dict) else False,
+                                    "warning": str(s_res.get("model_warning") or s_res.get("error") or "") if isinstance(s_res, dict) else "",
+                                }
+                            if warm_slots > 0 and top_mounts:
+                                for mount_dir in top_mounts[:2]:
+                                    with self._locked_pool() as pool:
+                                        convs_map = pool.get("conversations", {})
+                                        fresh_cnt = 0
+                                        for cid_e, entry_e in convs_map.items():
+                                            if not isinstance(entry_e, dict):
+                                                continue
+                                            e_mid = sanitize_machine_id(str(entry_e.get("machine_id") or ""))
+                                            if e_mid and self.machine_id and e_mid != self.machine_id:
+                                                continue
+                                            em = os.path.realpath(str(entry_e.get("mount_dir") or "")) if entry_e.get("mount_dir") else ""
+                                            if em != mount_dir:
+                                                continue
+                                            if entry_e.get("status") == "busy" and _pid_alive(int(entry_e.get("busy_pid") or 0)):
+                                                continue
+                                            e_stale, _sr, _mb = self._slot_stale_info(cid_e, entry_e)
+                                            if e_stale:
+                                                continue
+                                            lo = str(entry_e.get("last_outcome") or "")
+                                            if entry_e.get("last_done") is False or (lo and lo != "done"):
+                                                continue
+                                            try:
+                                                if float(entry_e.get("reserved_until") or 0.0) > time.time():
+                                                    continue
+                                            except (ValueError, TypeError):
+                                                pass
+                                            if int(entry_e.get("turns") or 0) == 0:
+                                                fresh_cnt += 1
+                                    needed = max(0, warm_slots - fresh_cnt)
+                                    for _ in range(needed):
+                                        p_ok, p_info = self._prepare_single_slot(
+                                            mount_dir,
+                                            min_idle_cap=max(warm_slots, DEFAULT_TARGET_WARM_SLOTS),
+                                        )
+                                        if p_ok:
+                                            replenished_slots.append(p_info)
+                                        else:
+                                            warnings.append(f"补建暖槽失败 ({mount_dir}): {p_info.get('error') or 'unknown'}")
+                                            break
+
+        with self._locked_pool() as pool:
+            pool_summary = self._pool_summary(pool)
+
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "deep": deep,
+            "keep_days": keep_days,
+            "removed_slots": removed_slots,
+            "removed_slots_count": len(removed_slots),
+            "cleaned_workspaces": cleaned_workspaces,
+            "removed_task_files": removed_task_files,
+            "removed_task_dirs": removed_task_dirs,
+            "cleaned_state_files": cleaned_state_files,
+            "metrics_reset": metrics_reset,
+            "model_optimized": model_optimized,
+            "replenished_slots": replenished_slots,
+            "optimize_skipped_reason": optimize_skipped_reason,
+            "nested_connected_folders": nested_connected_folders,
+            "pool_summary": pool_summary,
+            "warnings": warnings,
+        }
+
     def handle_rpc(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         if method == "ping":
             with self._tasks_lock:
@@ -2552,6 +2955,9 @@ class GeminiDockDaemon:
             target_dir = str(params.get("dir") or "")
             dry_run = bool(params.get("dry_run", False))
             return self._gc_state(keep_days=keep_days, target_dir=target_dir, dry_run=dry_run)
+
+        if method == "clean_state":
+            return self._clean_state(params)
 
         if method == "wait_task":
             if isinstance(params.get("task_ids"), list) and params.get("task_ids"):
@@ -2802,7 +3208,7 @@ class GeminiDockDaemon:
                         raw_lp = str(top_entry.get("last_project_dir") or "").strip()
                         top_last_proj = os.path.realpath(raw_lp) if raw_lp else ""
                         proj_canon = os.path.realpath(str(rec.project_dir))
-                        if top_turns > 0 and top_last_proj and top_last_proj != proj_canon:
+                        if top_turns > 0 and (not top_last_proj or top_last_proj != proj_canon):
                             non_stale_mount_cnt = 0
                             for cid_e, e in pool.get("conversations", {}).items():
                                 if not isinstance(e, dict):
