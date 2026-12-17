@@ -4203,14 +4203,22 @@ def cmd_wait(args) -> int:
     if not wait_all and not bool(getattr(args, "any", False)) and len(task_ids) == 1:
         wait_all = True
     timeout_sec = 1800.0 if args.timeout is None else max(0.1, float(args.timeout))
-    deadline = time.monotonic() + timeout_sec
+    t_start = time.monotonic()
+    deadline = t_start + timeout_sec
+    last_hb_ts = t_start
     client = _daemon_client()
     client.ensure_running()
+
+    def _item_ok(it: dict) -> bool:
+        if "all_passed" in it:
+            return bool(it.get("all_passed"))
+        return it.get("status") == "done"
 
     results: dict[str, dict] = {}
     pending = set(task_ids)
     while pending:
-        rem = deadline - time.monotonic()
+        now_m = time.monotonic()
+        rem = deadline - now_m
         if rem <= 0:
             out = {"ok": False, "code": 124, "timeout": True, "completed": list(results.values()), "pending": sorted(pending)}
             if args.json:
@@ -4218,6 +4226,10 @@ def cmd_wait(args) -> int:
             else:
                 eprint(f"等待超时（{timeout_sec:.0f}s），未完成任务：{', '.join(sorted(pending))}")
             return 124
+        if not args.json and (now_m - last_hb_ts) >= 60.0:
+            last_hb_ts = now_m
+            elapsed_wait = int(now_m - t_start)
+            eprint(f"[geminidock wait] 仍在等待 {len(pending)} 个任务 ({', '.join(sorted(pending))})... 已等待 {elapsed_wait}s")
         slice_wait = min(rem, 45.0)
         res = client.call(
             "wait_any",
@@ -4234,17 +4246,49 @@ def cmd_wait(args) -> int:
 
     ordered = [results[tid] for tid in task_ids if tid in results]
     first = ordered[0] if ordered else {}
-    all_ok = all(item.get("status") == "done" for item in ordered)
-    exit_code = 0 if all_ok else int(next((item.get("exit_code") or 14 for item in ordered if item.get("status") != "done"), 14))
+    all_ok = bool(ordered) and all(_item_ok(item) for item in ordered)
+    exit_code = 0 if all_ok else int(next((item.get("exit_code") or 14 for item in ordered if not _item_ok(item)), 14))
     if args.json:
         payload = first if len(task_ids) == 1 else {"ok": all_ok, "completed": ordered, "pending": sorted(pending)}
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         for item in ordered:
-            print(
-                f"[{item.get('task_id')}] status={item.get('status')} "
-                f"elapsed={item.get('elapsed_sec')}s result_path={item.get('result_path')}"
-            )
+            tid = str(item.get("task_id") or "")
+            st = str(item.get("status") or "")
+            cid = str(item.get("conv_id") or "-")
+            model_n = str(item.get("model_name") or "-")
+            elapsed = item.get("elapsed_sec") if item.get("elapsed_sec") is not None else item.get("wall_sec")
+            rp = str(item.get("result_path") or "")
+            print(f"[{tid}] status={st} conv_id={cid} model={model_n} elapsed={elapsed}s result_path={rp}")
+            changed = item.get("changed_files") or []
+            diff_stat = str(item.get("diff_stat") or "")
+            if changed or diff_stat:
+                preview_files = ", ".join(str(x) for x in changed[:20])
+                more = f" (+{len(changed) - 20} more)" if len(changed) > 20 else ""
+                print(f"  changed_files: {preview_files}{more}" + (f" ({diff_stat})" if diff_stat else ""))
+            if item.get("verify_ok") is not None or item.get("scope_violations"):
+                print(
+                    f"  verify_ok={item.get('verify_ok')} repair_turns={item.get('repair_turns', 0)} "
+                    f"scope_violations={item.get('scope_violations') or []}"
+                )
+            if item.get("error"):
+                print(f"  error: {item.get('error')}")
+            result_txt = str(item.get("result") or "").strip()
+            if not result_txt and rp:
+                rp_path = Path(rp)
+                if rp_path.is_file():
+                    try:
+                        result_txt = rp_path.read_text(encoding="utf-8", errors="replace").strip()
+                    except OSError:
+                        result_txt = ""
+            if result_txt:
+                print("--- RESULT ---")
+                if len(result_txt) > 12000:
+                    print(result_txt[:12000])
+                    print(f"... (内容过长已截断，完整正文见: {rp})")
+                else:
+                    print(result_txt)
+                print("--- END RESULT ---")
     return exit_code
 
 
@@ -4954,7 +4998,7 @@ def _read_installed_version(install_dir: Path | None = None) -> str:
                     return v
         except OSError:
             pass
-    return "3.3.0"
+    return "3.3.1"
 
 
 def _read_install_meta(install_dir: Path) -> dict:

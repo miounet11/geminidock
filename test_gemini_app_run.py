@@ -3605,7 +3605,7 @@ function run(argv) {
         self.assertEqual(pref, ["sidebar.conversation.c_fresh"])
         self.assertIn("sidebar.conversation.c_stale", excl)
 
-    def _make_local_git_remote(self, tmp_path: Path, ver: str = "3.3.0") -> tuple[Path, Path]:
+    def _make_local_git_remote(self, tmp_path: Path, ver: str = "3.3.1") -> tuple[Path, Path]:
         import shutil
         repo_root = Path(__file__).resolve().parent
         work = tmp_path / "upstream-work"
@@ -3643,7 +3643,7 @@ function run(argv) {
             install_dir = home / ".local" / "share" / "geminidock"
             state_dir = tmp / "state"
             state_dir.mkdir()
-            _, bare = self._make_local_git_remote(tmp, ver="3.3.0")
+            _, bare = self._make_local_git_remote(tmp, ver="3.3.1")
 
             env = os.environ.copy()
             env["HOME"] = str(home)
@@ -3668,12 +3668,12 @@ function run(argv) {
                 env=env,
             )
             self.assertEqual(p1.returncode, 0, p1.stdout + "\n" + p1.stderr)
-            self.assertEqual((install_dir / "VERSION").read_text(encoding="utf-8").strip(), "3.3.0")
+            self.assertEqual((install_dir / "VERSION").read_text(encoding="utf-8").strip(), "3.3.1")
             self.assertTrue((install_dir / "fleet_engine.py").is_file())
             self.assertTrue((install_dir / "src" / ".git").is_dir())
             meta = json.loads((install_dir / ".install-meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["bootstrap_mode"], "pipe")
-            self.assertEqual(meta["version"], "3.3.0")
+            self.assertEqual(meta["version"], "3.3.1")
 
             mcp_mtime_1 = (install_dir / "mcp_server.py").stat().st_mtime
             time.sleep(0.05)
@@ -3769,7 +3769,7 @@ function run(argv) {
             agents_text = (home / ".codex" / "AGENTS.md").read_text(encoding="utf-8")
             self.assertIn("Keep me.", agents_text)
             self.assertEqual(agents_text.count("GEMINIDOCK_COMMANDS_BEGIN"), 1)
-            self.assertIn("GEMINIDOCK_COMMANDS_BEGIN v3.3.0", agents_text)
+            self.assertIn("GEMINIDOCK_COMMANDS_BEGIN v3.3.1", agents_text)
             self.assertNotIn("使用 Gemini App 当后台并行子代理", agents_text)
 
             toml_text = (home / ".codex" / "config.toml").read_text(encoding="utf-8")
@@ -3788,7 +3788,7 @@ function run(argv) {
             state_dir = tmp / "state"
             state_dir.mkdir()
             (install_dir / "VERSION").write_text("3.0.0\n", encoding="utf-8")
-            _, bare = self._make_local_git_remote(tmp, ver="3.3.0")
+            _, bare = self._make_local_git_remote(tmp, ver="3.3.1")
 
             env = os.environ.copy()
             env["HOME"] = str(home)
@@ -3806,7 +3806,7 @@ function run(argv) {
             self.assertTrue(chk["ok"])
             self.assertFalse(chk["up_to_date"])
             self.assertEqual(chk["installed_version"], "3.0.0")
-            self.assertEqual(chk["remote_version"], "3.3.0")
+            self.assertEqual(chk["remote_version"], "3.3.1")
 
             p_up = subprocess.run(
                 [
@@ -3820,7 +3820,7 @@ function run(argv) {
             up = json.loads(p_up.stdout)
             self.assertTrue(up["ok"])
             self.assertEqual(up["old_version"], "3.0.0")
-            self.assertEqual(up["new_version"], "3.3.0")
+            self.assertEqual(up["new_version"], "3.3.1")
 
             p_ver = subprocess.run(
                 [sys.executable, str(home / ".local" / "bin" / "geminidock"), "version", "--json"],
@@ -3828,7 +3828,7 @@ function run(argv) {
             )
             self.assertEqual(p_ver.returncode, 0, p_ver.stderr)
             ver_obj = json.loads(p_ver.stdout)
-            self.assertEqual(ver_obj["version"], "3.3.0")
+            self.assertEqual(ver_obj["version"], "3.3.1")
 
 
     def test_cli_clean_host_artifacts_rc_dedupe_stray_rules_and_deep_bak(self):
@@ -3841,7 +3841,7 @@ function run(argv) {
             bin_dir = home / ".local" / "bin"
             (install_dir / "__pycache__").mkdir(parents=True)
             (install_dir / "__pycache__" / "foo.pyc").write_bytes(b"pyc")
-            (install_dir / "VERSION").write_text("3.3.0\n", encoding="utf-8")
+            (install_dir / "VERSION").write_text("3.3.1\n", encoding="utf-8")
             state_dir.mkdir(parents=True)
             bin_dir.mkdir(parents=True)
 

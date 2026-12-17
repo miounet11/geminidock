@@ -184,9 +184,9 @@ EOF
     exec env GEMINIDOCK_BOOTSTRAPPED=1 bash "$MANAGED_SRC_DIR/install.sh" ${FWD_ARGS[@]+"${FWD_ARGS[@]}"}
   fi
 
-  local INSTALL_VERSION="3.3.0"
+  local INSTALL_VERSION="3.3.1"
   if [[ -f "$SCRIPT_DIR/VERSION" ]]; then
-    INSTALL_VERSION="$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo '3.3.0')"
+    INSTALL_VERSION="$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo '3.3.1')"
   fi
 
   local BIN_DIR="$HOME/.local/bin"

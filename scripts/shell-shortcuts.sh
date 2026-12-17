@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GeminiDock v3.3.0 终端快捷命令（兼容 Bash 3.2+ 与 zsh）
+# GeminiDock v3.3.1 终端快捷命令（兼容 Bash 3.2+ 与 zsh）
 # 用法：在 ~/.zshrc 或 ~/.bashrc 中添加：
 #   [ -f ~/.local/share/geminidock/scripts/shell-shortcuts.sh ] && source ~/.local/share/geminidock/scripts/shell-shortcuts.sh
 

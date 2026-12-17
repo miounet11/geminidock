@@ -36,7 +36,7 @@ def _read_version() -> str:
                 return v
     except OSError:
         pass
-    return "3.3.0"
+    return "3.3.1"
 
 
 ACP_PROTOCOL_VERSION = 1

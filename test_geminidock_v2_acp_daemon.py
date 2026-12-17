@@ -2472,7 +2472,7 @@ print(json.dumps({"ok": True, "code": 0, "oneshot": True}))
 
             send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}})
             r1 = recv_until(1)
-            self.assertEqual(r1["result"]["agentInfo"]["version"], "3.3.0")
+            self.assertEqual(r1["result"]["agentInfo"]["version"], "3.3.1")
             send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
             send({"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": str(self.proj_app)}})
             sid = recv_until(2)["result"]["sessionId"]
@@ -2927,6 +2927,68 @@ print(json.dumps({"ok": True, "code": 0, "oneshot": True}))
             if daemon is not None:
                 daemon._stop_event.set()
                 daemon.ax.close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_v331_submit_wakeup_contract_and_wait_fleet_with_result_output(self):
+        """v3.3.1: submit_task/fleet_run 明确返回 auto_push_notification=False 与 wait_command；wait_any 与 CLI wait 支持 fleet_id 并回传完整 result.md 正文。"""
+        sys.path.insert(0, str(WORK_DIR))
+        import geminidockd
+
+        c1 = "sidebar.conversation.c_wup_01"
+        self._write_pool({
+            c1: {"mount_dir": str(self.parent_dev.resolve()), "status": "idle", "busy_pid": 0, "task_id": "", "turns": 0, "last_used_ts": 1.0},
+        })
+        env_d = self._env([self.parent_dev], extra={"GEMINI_DOCK_MACHINE_ID": "mac-wup-1"})
+        client = geminidockd.DaemonClient(self.state_dir)
+        old_env = {k: os.environ.get(k) for k in ("GEMINI_APP_RUN_STATE_DIR", "GEMINI_APP_RUN_HELPER_BIN", "FAKE_HELPER_LOG", "FAKE_CONNECTED_FOLDERS")}
+        os.environ.update({
+            "GEMINI_APP_RUN_STATE_DIR": str(self.state_dir),
+            "GEMINI_APP_RUN_HELPER_BIN": str(self.helper),
+            "FAKE_HELPER_LOG": str(self.log_file),
+            "FAKE_CONNECTED_FOLDERS": json.dumps([str(self.parent_dev)]),
+        })
+        try:
+            sub = client.call("submit_task", {"dir": str(self.proj_app), "brief_text": "Wakeup contract test", "no_reserve": True})
+            self.assertTrue(sub.get("ok"), sub)
+            self.assertIs(sub.get("auto_push_notification"), False)
+            self.assertIn(sub["task_id"], str(sub.get("wait_command") or ""))
+            self.assertIn("geminidock wait", str(sub.get("next_action_required") or ""))
+
+            p_wait = subprocess.run([str(CLI_BIN), "wait", sub["task_id"], "--all", "--timeout", "15"], env=env_d, capture_output=True, text=True)
+            self.assertEqual(p_wait.returncode, 0, p_wait.stderr)
+            self.assertIn("status=done", p_wait.stdout)
+            self.assertIn("conv_id=", p_wait.stdout)
+            self.assertIn("--- RESULT ---", p_wait.stdout)
+            self.assertIn("Result Turn 1", p_wait.stdout)
+
+            # Fleet wakeup contract + wait_any / CLI wait support for fleet_*
+            fl = client.call("fleet_run", {
+                "dir": str(self.proj_app),
+                "isolation": "shared",
+                "lanes": [{"id": "lane-a", "prompt": "Check A", "read_only": True}],
+            })
+            self.assertTrue(fl.get("ok"), fl)
+            self.assertIs(fl.get("auto_push_notification"), False)
+            self.assertIn(fl["fleet_id"], str(fl.get("wait_command") or ""))
+            self.assertIn("geminidock wait", str(fl.get("next_action_required") or ""))
+
+            wa = client.call("wait_any", {"task_ids": [fl["fleet_id"]], "wait_all": True, "max_wait_sec": 15.0}, timeout_sec=20.0)
+            self.assertTrue(wa.get("ok") and wa.get("all_done"), wa)
+            self.assertEqual((wa.get("completed") or [{}])[0].get("fleet_id"), fl["fleet_id"])
+
+            p_fw = subprocess.run([str(CLI_BIN), "wait", fl["fleet_id"], "--all", "--timeout", "15"], env=env_d, capture_output=True, text=True)
+            self.assertEqual(p_fw.returncode, 0, p_fw.stderr)
+            self.assertIn(fl["fleet_id"], p_fw.stdout)
+            self.assertIn("--- RESULT ---", p_fw.stdout)
+        finally:
+            try:
+                client.call("shutdown", {}, timeout_sec=2.0, auto_start=False)
+            except Exception:
+                pass
             for k, v in old_env.items():
                 if v is None:
                     os.environ.pop(k, None)

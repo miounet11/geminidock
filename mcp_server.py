@@ -64,7 +64,7 @@ def _read_version() -> str:
                 return v
     except OSError:
         pass
-    return "3.1.0"
+    return "3.3.1"
 
 
 SERVER_INFO = {"name": "gemini-app", "version": _read_version()}
@@ -73,7 +73,7 @@ PROTOCOL_VERSION = "2024-11-05"
 TOOLS = [
     {
         "name": "submit",
-        "description": "异步非阻塞向本机 Gemini App 任务模式派发新任务或追问（约 1~2 秒返回 task_id 与 conv_id），优先复用已连接父目录暖槽（clean_repo=true 隔离交接目录与沙箱）；之后用 wait / wait_any / steer / cancel 控制，永不触发 60s MCP 超时。仅同任务短追问（<=3~4轮）传 conv_id。",
+        "description": "⚠️ MCP submit 不会自动推送完成通知！拿到 task_id 后严禁直接结束回合干等，必须立刻用后台命令执行 `geminidock wait <task_id...> --all --timeout 1800`（触发宿主自动唤醒并带回完整结果），或在无终端宿主中循环调用 `wait(..., wait_mode=\"until_done\", max_wait_sec=45)` 直至 `done=true`。异步非阻塞向本机 Gemini App 任务模式派发新任务或追问（约 1~2 秒返回 task_id 与 conv_id），优先复用已连接父目录暖槽（clean_repo=true 隔离交接目录与沙箱）；仅同任务短追问（<=3~4轮）传 conv_id。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -128,7 +128,7 @@ TOOLS = [
     },
     {
         "name": "wait",
-        "description": "等待任务完成或流式拉取产出。默认 wait_mode=\"until_done\" 满等至终态或 max_wait_sec 到期，避免中间增量频繁唤醒；submit 返回 status=\"queued\" 时直接继续 wait 即可，无需重复提交。",
+        "description": "等待任务完成（同时支持普通 task_id 与 fleet_id）或流式拉取产出。默认 wait_mode=\"until_done\" 满等至终态或 max_wait_sec 到期；若返回 done=false 必须继续调用 wait 或改用后台命令 `geminidock wait <task_id...> --all --timeout 1800` 等待宿主自动唤醒，严禁干等。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -149,7 +149,7 @@ TOOLS = [
     },
     {
         "name": "wait_any",
-        "description": "多任务并发回收：零轮询阻塞等待 task_ids 中任一任务完成（或设 wait_all=true 等全部完成）直到 max_wait_sec 到期。",
+        "description": "多任务并发回收（同时支持普通 task_id 与 fleet_id）：阻塞等待 task_ids 中任一任务完成（或设 wait_all=true 等全部完成）直到 max_wait_sec 到期；若仍有 pending 未完成请继续调用或挂后台 `geminidock wait`。",
         "inputSchema": {
             "type": "object",
             "properties": {

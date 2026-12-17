@@ -547,6 +547,14 @@ class FleetOrchestrator:
             "total_lanes": len(lanes),
             "waves": max(waves.values()) if waves else 1,
             "lanes": [{"id": l["id"], "wave": waves[l["id"]], "read_only": l["read_only"], "write_scope": l["write_scope"]} for l in lanes],
+            "auto_push_notification": False,
+            "wait_command": f"geminidock wait {fleet_id} --all --timeout 1800",
+            "next_action_required": (
+                f"MCP submit(lanes=...) 不会自动推送完成通知！严禁现在直接结束回合干等。"
+                f"请立即用后台终端命令运行 `geminidock wait {fleet_id} --all --timeout 1800`"
+                f"（完成后宿主会自动唤醒并带回完整结果），"
+                f"或在无终端宿主中循环调用 MCP `wait(task_id='{fleet_id}', wait_mode='until_done', max_wait_sec=45)` 直至 `done=true`。"
+            ),
         }
 
     def _run_lane(self, rec: FleetRecord, lane: dict[str, Any], wave: int, cur_conc_lock: threading.Lock, active_counter: list[int]) -> dict[str, Any]:
@@ -724,6 +732,9 @@ class FleetOrchestrator:
                 rec.finished_ts = time.time()
                 self._save_fleet(rec)
                 rec._cond.notify_all()
+        finally:
+            with self.daemon._any_done_cond:
+                self.daemon._any_done_cond.notify_all()
 
     def wait_fleet(self, fleet_id: str, max_wait_sec: float = 45.0) -> dict[str, Any]:
         with self._lock:

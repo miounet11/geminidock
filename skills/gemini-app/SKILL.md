@@ -3,7 +3,7 @@ name: gemini-app
 description: 把代码编写、重构、只读规划、代码审查、联网调研或排查任务派给本机 Gemini 桌面版（Task 模式）在后台并发执行，支持异步 submit/wait/steer/cancel、ACP v1 协议与同对话追问。
 ---
 
-# 用本机 Gemini App 当后台并行子代理（v3.3.0 最高质量工程引擎 + 一键纯净升级）
+# 用本机 Gemini App 当后台并行子代理（v3.3.1 最高质量工程引擎 + 自动唤醒等待 + 一键纯净升级）
 
 当需要把任务分派给本机 `/Applications/Gemini.app` 的 Task 模式处理时，优先使用 **`gemini-app` MCP v2（异步并发 + 自动排队）** 或 **`clavue` 原生 ACP Peer（`gemini-desktop`）**，也可直接调用 `gemini-app-run` CLI。
 
@@ -35,9 +35,10 @@ description: 把代码编写、重构、只读规划、代码审查、联网调�
    - `mode="plan"` 默认启用 `no_reserve=true`；首行含 `[重]`/`[方案]` 或显式传 `model="carbon"` / `"neon"` / `"strongest"` 时纯后台自动切换模型（支持 `carbon:highest` 等后缀自动剥离）。
    - 同仓库可写任务（`serialize_repo_writes=true`）自动串行防冲突；只读 `mode="plan"` 与其他仓库任务不阻塞并发；多 Mac 同账号按 `machine_id` 自动隔离槽位。
    - 可连续调用 `submit` 并发起多个任务，主 Agent 继续干自己的活。
-3. **零轮询等待 / 多任务并发回收**：
-   - 单任务：`wait(task_id="...", wait_mode="until_done", max_wait_sec=45)`（默认满等至终态或超时，不因微增量提前唤醒）。
-   - 多任务并发：`wait_any(task_ids=["t1", "t2"], max_wait_sec=45)` 或终端后台执行 `geminidock wait <t1> <t2> --all --timeout 1800`。
+3. **禁止空等！`submit` 后必须挂后台 `geminidock wait` 唤醒或循环 `wait`**：
+   - **重要铁律**：MCP `submit` 不会自动推送完成通知！拿到 `task_id` 后**严禁**直接输出“等待完成通知”并结束回合。
+   - **支持后台终端命令的宿主（Antigravity / Claude Code / Codex / Cursor）**：立刻后台运行 `geminidock wait <task_id...> --all --timeout 1800`（完成后自动唤醒宿主并输出完整 `result.md`）。
+   - **纯 MCP 宿主**：循环调用 `wait(task_id="...", wait_mode="until_done", max_wait_sec=45)` 或 `wait_any(task_ids=["t1", "t2"], max_wait_sec=45)` 直至 `done=true`。
 4. **中途纠偏 / 停止 / 追问 / 释槽 / 切模型**：
    - 运行中改派：`steer(task_id="...", message="先别改 X，只看 Y")`
    - 立即停止并释槽：`cancel(task_id="...")`

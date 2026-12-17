@@ -112,7 +112,7 @@ def _read_daemon_version() -> str:
                 return v
     except OSError:
         pass
-    return "3.3.0"
+    return "3.3.1"
 
 
 DAEMON_VERSION = _read_daemon_version()
@@ -2201,6 +2201,8 @@ class GeminiDockDaemon:
             self._any_done_cond.notify_all()
 
     def _task_snapshot_result(self, task_id: str, from_offset: int = 0) -> dict[str, Any]:
+        if task_id.startswith("fleet_"):
+            return self.fleet.fleet_status(task_id)
         with self._tasks_lock:
             rec = self._tasks.get(task_id)
         if rec is None:
@@ -3700,6 +3702,14 @@ class GeminiDockDaemon:
                     "write_scope": list(rec.write_scope),
                     "auto_prepared_slot": rec.auto_prepared_slot,
                     "machine_id": self.machine_id,
+                    "auto_push_notification": False,
+                    "wait_command": f"geminidock wait {task_id} --all --timeout 1800",
+                    "next_action_required": (
+                        f"MCP submit 不会自动推送完成通知！严禁现在直接结束回合干等。"
+                        f"请立即用后台终端命令运行 `geminidock wait {task_id} --all --timeout 1800`"
+                        f"（完成后宿主会自动唤醒并带回完整结果），"
+                        f"或在无终端宿主中循环调用 MCP `wait(task_id='{task_id}', wait_mode='until_done', max_wait_sec=45)` 直至 `done=true`。"
+                    ),
                 }
             if should_retry and queue_if_busy:
                 rec.status = "queued"
@@ -3737,6 +3747,14 @@ class GeminiDockDaemon:
                     "task_type": rec.task_type,
                     "write_scope": list(rec.write_scope),
                     "machine_id": self.machine_id,
+                    "auto_push_notification": False,
+                    "wait_command": f"geminidock wait {task_id} --all --timeout 1800",
+                    "next_action_required": (
+                        f"MCP submit 不会自动推送完成通知！严禁现在直接结束回合干等。"
+                        f"请立即用后台终端命令运行 `geminidock wait {task_id} --all --timeout 1800`"
+                        f"（完成后宿主会自动唤醒并带回完整结果），"
+                        f"或在无终端宿主中循环调用 MCP `wait(task_id='{task_id}', wait_mode='until_done', max_wait_sec=45)` 直至 `done=true`。"
+                    ),
                 }
             if should_retry and not queue_if_busy and time.time() < slot_deadline:
                 time.sleep(min(1.0, max(0.1, slot_deadline - time.time())))

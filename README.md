@@ -16,6 +16,13 @@
 
 ---
 
+## v3.3.1 修复 `submit` 后宿主干等无响应（后台自动唤醒契约 + `fleet wait` 完整回传）
+
+- **彻底解决派活后“等待完成通知”干等死锁**：`geminidockd`（`submit_task` / `fleet_run`）返回显式 `auto_push_notification: false`、`wait_command` 与 `next_action_required`，并在 MCP `submit` / `wait` / `wait_any` 描述及全局规则中明确规定：**拿到 `task_id` 后严禁直接结束回合干等**，有终端的宿主必须立刻后台运行 `geminidock wait <task_id...> --all --timeout 1800`（完成时自动唤醒宿主并一步带回完整结果），无终端宿主则循环调用 `wait(..., wait_mode="until_done", max_wait_sec=45)`。
+- **增强 `geminidock wait` 与 `wait_any`**：`wait_any` 与 `geminidock wait` 现已原生支持 `fleet_*` ID（并在 `fleet` 结束时立即唤醒等待者）；`geminidock wait` 输出包含 `conv_id`、`model`、`changed_files`、`verify_ok`、`error` 与完整 `result.md` 正文，且每 60s 输出保活心跳防止宿主误判僵死。
+
+---
+
 ## v3.3.0 一键纯净升级与历史污染彻底清除
 
 - **升级即净化（`geminidock upgrade` / `install.sh` 默认自动清理优化）**：每次升级自动完成 6 维历史错误清理，绝不把旧版脏状态带入新版本：

@@ -2,6 +2,16 @@
 
 本项目所有重要变更均记录于此。
 
+## [3.3.1] - 2026-12-17
+
+### 修复 `submit` 后宿主 Agent 干等无响应（自动唤醒契约 + `fleet wait` 支持）
+- **后台自动唤醒契约 (`geminidockd.py` / `fleet_engine.py` / `mcp_server.py` / `templates/command-rules.md` / `skills/gemini-app/SKILL.md`)**：
+  - `submit_task`（`running` 与 `queued`）及 `fleet_run` 返回字典新增 `auto_push_notification: false`、`wait_command` 与 `next_action_required`，明确告知宿主 Agent「MCP `submit` 不会主动推送完成通知，严禁结束回合干等」；
+  - 加固 `mcp_server.py` 中 `submit` / `wait` / `wait_any` 描述及 6 大宿主全局规则：有终端的宿主拿到 `task_id` 后必须立即通过后台命令运行 `geminidock wait <task_id...> --all --timeout 1800` 等待自动唤醒，无终端宿主则循环调用 `wait(..., wait_mode="until_done", max_wait_sec=45)` 直至 `done=true`。
+- **`wait_any` 与 `geminidock wait` 支持 `fleet_*` 与完整回传 (`geminidockd.py` / `fleet_engine.py` / `gemini-app-run`)**：
+  - `geminidockd._task_snapshot_result` 识别 `fleet_` 前缀并路由至 `self.fleet.fleet_status`；`fleet_engine._run_fleet_coord` 结束时通知 `self.daemon._any_done_cond` 实现零延迟唤醒；
+  - `cmd_wait` 非 `--json` 输出补全 `conv_id`、`model`、`changed_files`、`verify_ok`、`error` 与完整 `result.md` 正文（支持 `all_passed` / `wall_sec`），并每 60s 向 stderr 打印保活心跳。
+
 ## [3.3.0] - 2026-12-17
 
 ### 一键纯净升级与历史污染彻底清除
