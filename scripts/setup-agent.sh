@@ -288,7 +288,7 @@ Clavue 单次 MCP 调用大约 60 秒就会断开。本机 `~/.clavue/mcp.json` 
 - 返回 `status: "done"`：直接读结果。
 - 返回 `status: "running"` 和 `task_id`：不要重派。接着调用 `status(task_id=...)` 直到完成。
 - 也可以传 `background=true`，大约 2.5 秒拿到 `task_id`。
-- 只用 `dispatch`、`followup`、`status`。不要调用旧版的 `submit`、`wait`、`geminidockd`。
+- 只用 `dispatch`、`followup`、`status`。
 EOF
   fi
   echo "✓ 已安装 Clavue Skill: $dest/SKILL.md（新开 clavue 会话后生效）"

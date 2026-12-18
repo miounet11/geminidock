@@ -1,7 +1,7 @@
 <!-- GAPP_ALIAS_BEGIN -->
 # gapp
 
-本机 Gemini App 叫做 **gapp**。看到下面的口令，就用已接入的 `gemini-app` MCP 派发：新任务用 `dispatch`，同一对话追问用 `followup`，没完成用 `status(task_id=...)` 回收。不要调用旧的 `submit`、`wait`、`geminidockd`。
+本机 Gemini App 叫做 **gapp**。看到下面的口令，就用已接入的 `gemini-app` MCP 派发：新任务用 `dispatch`，同一对话追问用 `followup`，没完成用 `status(task_id=...)` 回收。只用这三个工具。
 
 | 口令 | 传给 `model` |
 | --- | --- |

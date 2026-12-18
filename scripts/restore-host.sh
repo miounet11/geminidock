@@ -219,14 +219,19 @@ for root in roots:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             continue
-        if "GEMINIDOCK_COMMANDS_BEGIN" in text or "geminidockd" in text:
+        if "GEMINIDOCK_COMMANDS_BEGIN" in text or "shell-shortcuts.sh" in text or "使用 Gemini App 当后台并行子代理" in text:
             left.append(str(path))
+            continue
+        for line in text.splitlines():
+            if "geminidockd" in line and "不要" not in line:
+                left.append(str(path))
+                break
 if left:
     print("仍有旧规则残留:")
     for item in left:
         print("  " + item)
     raise SystemExit(1)
-print("✓ 宿主配置里已没有旧版命令前缀规则和 geminidockd")
+print("✓ 宿主配置里只剩 gapp 口令。旧版命令前缀规则已经清掉。")
 PY
 
 echo ""
