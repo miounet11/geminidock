@@ -139,6 +139,8 @@ bash scripts/doctor.sh
 
 ## 日常使用（MCP 与 CLI）
 
+完整最佳实践在 [使用说明](./MAIN-USE.md#最佳实践)：口令、一次派一件活、用 `status(task_id)` 回收、以及哪些活留给宿主。
+
 ### 通过 MCP 口头指挥
 
 重启宿主后直接说任务。短口令 `gapp` 就是 Gemini App：`gappne` 用 Neon，`gappcar` 用 Carbon，`gapphy` 用 Hydrogen。
@@ -261,6 +263,7 @@ bash install.sh && bash scripts/doctor.sh
 
 ## 文档导航
 
+- **使用说明**：[MAIN-USE.md](./MAIN-USE.md) — gapp 口令、派活、回收和分工的最佳实践
 - **安装手册**：[docs/setup.md](./docs/setup.md) — Apple Silicon / macOS 15+、Gatekeeper、各宿主 TCC 权限矩阵与升级卸载
 - **宿主接入**：[docs/agents.md](./docs/agents.md) — Antigravity、Codex、Claude Code、Cursor、Clavue、Grok 与 gapp 口令
 - **Colab GPU 扩展**：[docs/colab-mcp.md](./docs/colab-mcp.md) — 官方 `colab-mcp` 隔离部署、通用桥接层原理与合规边界

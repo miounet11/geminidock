@@ -18,7 +18,7 @@ description: gapp 是本机 Gemini App。gappne 用 Neon，gappcar 用 Carbon，
 `gappne /Users/me/projects/my-app 给 src/parser.py 补齐单元测试并跑通，做完给我总结` 就是 `dispatch(dir=该路径, model=Neon, brief_text=其余要求)`。返回 `running` 时用 `status(task_id=...)` 回收，不要重派。
 <!-- GAPP_ALIAS_END -->
 
-当需要把一件独立的活（如实现功能、写测试、代码审查、仓内调研）分派给本机 `/Applications/Gemini.app` 的 Task 模式处理时，使用 `gemini-app-run`（或已配置的 `gemini-app` MCP 工具）。
+当需要把一件独立的活（如实现功能、写测试、代码审查、仓内调研）分派给本机 `/Applications/Gemini.app` 的 Task 模式处理时，使用 `gemini-app-run`（或已配置的 `gemini-app` MCP 工具）。口令、回收和分工的最佳实践见仓库里的 `MAIN-USE.md`。
 
 ## 适用与限制
 - **适用**：目标目录已关联到 Gemini App（或其父目录已预连，如 `~/work`），任务可独立在项目目录内读写文件并跑本地命令。

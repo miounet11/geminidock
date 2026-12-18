@@ -122,7 +122,7 @@ bash scripts/setup-agent.sh --agent grok
 
 ## 派活 Prompt 书写建议
 
-指挥主 Agent 把任务交给 Gemini App 时，尽量包含三要素（可直接复用 [examples/brief-template.md](../examples/brief-template.md)）：
+日常怎么派、怎么收，见 [使用说明里的最佳实践](../MAIN-USE.md#最佳实践)。指挥主 Agent 时尽量包含三要素（可直接复用 [examples/brief-template.md](../examples/brief-template.md)）：
 1. **明确项目绝对路径**（位于 Gemini 已连接父目录内，如 `/Users/<你>/projects/my-app`）；
 2. **明确允许修改范围与禁止事项**；
 3. **给出本地验收命令**（如 `pytest` / `npm test`），要求把实测输出写入 `result.md` 并在末行写 `DONE`。
