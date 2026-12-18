@@ -281,5 +281,20 @@ class McpServerTests(unittest.TestCase):
                     s.close()
 
 
+    def test_wait_cap_env_for_short_timeout_hosts(self):
+        old = os.environ.get("GEMINI_APP_MCP_MAX_WAIT_SECONDS")
+        try:
+            os.environ["GEMINI_APP_MCP_MAX_WAIT_SECONDS"] = "45"
+            self.assertEqual(mcp_server._bounded_wait_seconds(145), 45.0)
+            self.assertEqual(mcp_server._bounded_wait_seconds(20), 20.0)
+            os.environ["GEMINI_APP_MCP_MAX_WAIT_SECONDS"] = "0"
+            self.assertEqual(mcp_server._bounded_wait_seconds(145), 145.0)
+        finally:
+            if old is None:
+                os.environ.pop("GEMINI_APP_MCP_MAX_WAIT_SECONDS", None)
+            else:
+                os.environ["GEMINI_APP_MCP_MAX_WAIT_SECONDS"] = old
+
+
 if __name__ == "__main__":
     unittest.main()

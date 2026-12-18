@@ -98,7 +98,7 @@ TOOLS = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
+                    "description": "可选：Gemini.app 模型。Neon / Carbon / Hydrogen，或短名 ne / car / hy（口令 gappne / gappcar / gapphy）。不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
                 },
                 "background": {
                     "type": "boolean",
@@ -133,7 +133,7 @@ TOOLS = [
                 },
                 "model": {
                     "type": "string",
-                    "description": "可选：指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen）；不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
+                    "description": "可选：Gemini.app 模型。Neon / Carbon / Hydrogen，或短名 ne / car / hy（口令 gappne / gappcar / gapphy）。不传则沿用 GEMINI_APP_DEFAULT_MODEL 或当前界面模型",
                 },
                 "background": {
                     "type": "boolean",
@@ -212,6 +212,23 @@ def _read_text_safe(path_str: str) -> str:
     if p.is_file():
         return p.read_text(encoding="utf-8", errors="replace")
     return ""
+
+
+def _bounded_wait_seconds(raw: object) -> float:
+    """Cap sync MCP wait. GEMINI_APP_MCP_MAX_WAIT_SECONDS lets short-timeout hosts (Clavue, 60s) return before the client kills the call."""
+    try:
+        wait = float(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        wait = DEFAULT_WAIT_SECONDS
+    cap_raw = os.environ.get("GEMINI_APP_MCP_MAX_WAIT_SECONDS", "").strip()
+    if cap_raw:
+        try:
+            cap = float(cap_raw)
+        except ValueError:
+            cap = 0.0
+        if cap > 0:
+            wait = min(wait, cap)
+    return min(max(0.1, wait), MAX_SYNC_WAIT_SECONDS)
 
 
 def _resolve_timeout_minutes(args: dict) -> float:
@@ -437,7 +454,7 @@ def handle_request(req: dict) -> dict | None:
                 args["brief_text"],
                 _resolve_timeout_minutes(args),
                 background=bool(args.get("background", False)),
-                wait_seconds=float(args.get("wait_seconds", DEFAULT_WAIT_SECONDS)),
+                wait_seconds=_bounded_wait_seconds(args.get("wait_seconds", DEFAULT_WAIT_SECONDS)),
                 model=str(args.get("model") or ""),
             )
         elif name == "followup":
@@ -447,7 +464,7 @@ def handle_request(req: dict) -> dict | None:
                 _resolve_timeout_minutes(args),
                 conv_id=args["conv_id"],
                 background=bool(args.get("background", False)),
-                wait_seconds=float(args.get("wait_seconds", DEFAULT_WAIT_SECONDS)),
+                wait_seconds=_bounded_wait_seconds(args.get("wait_seconds", DEFAULT_WAIT_SECONDS)),
                 model=str(args.get("model") or ""),
             )
         elif name == "status":

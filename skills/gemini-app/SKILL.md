@@ -1,9 +1,22 @@
 ---
 name: gemini-app
-description: 把独立的代码编写、重构、调研或排查任务派给本机 Gemini 桌面版（Task 模式）在后台执行，拿回结果或在同一对话里追问。
+description: gapp 是本机 Gemini App。gappne 用 Neon，gappcar 用 Carbon，gapphy 用 Hydrogen。用 dispatch / followup / status 后台派发并回收结果。
 ---
 
-# 用本机 Gemini App 当子代理
+# 用 gapp（本机 Gemini App）当子代理
+
+<!-- GAPP_ALIAS_BEGIN -->
+用户把 Gemini App 叫做 **gapp**。
+
+| 口令 | 模型 |
+| --- | --- |
+| `gapp` | 当前模型 |
+| `gappne` | Neon |
+| `gappcar` | Carbon |
+| `gapphy` | Hydrogen |
+
+`gappne /Users/me/projects/my-app 给 src/parser.py 补齐单元测试并跑通，做完给我总结` 就是 `dispatch(dir=该路径, model=Neon, brief_text=其余要求)`。返回 `running` 时用 `status(task_id=...)` 回收，不要重派。
+<!-- GAPP_ALIAS_END -->
 
 当需要把一件独立的活（如实现功能、写测试、代码审查、仓内调研）分派给本机 `/Applications/Gemini.app` 的 Task 模式处理时，使用 `gemini-app-run`（或已配置的 `gemini-app` MCP 工具）。
 

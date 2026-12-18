@@ -1,4 +1,4 @@
-# 宿主 Agent 接入指南（Antigravity / Codex / Claude Code / Cursor）
+# 宿主 Agent 接入指南（Antigravity / Codex / Claude Code / Cursor / Clavue / Grok）
 
 [← 返回中文 README](../README.md) | [English README](../README.en.md)
 
@@ -20,6 +20,8 @@ bash scripts/setup-agent.sh --agent antigravity
 bash scripts/setup-agent.sh --agent codex
 bash scripts/setup-agent.sh --agent claude
 bash scripts/setup-agent.sh --agent cursor
+bash scripts/setup-agent.sh --agent clavue
+bash scripts/setup-agent.sh --agent grok
 ```
 
 所有被修改的配置文件均会提前备份为 `.bak`，重复执行安全幂等，不会产生重复配置块。
@@ -75,6 +77,46 @@ macOS 下的 GUI 桌面应用（Antigravity、ChatGPT/Codex 桌面端、Cursor�
 - **MCP 配置文件**：`~/.cursor/mcp.json`（参考 [examples/cursor-mcp.json](../examples/cursor-mcp.json)）
 - **生效方式**：重启 Cursor 或在 **Cursor Settings → MCP** 里点刷新。
 - **辅助功能**：勾选 `/Applications/Cursor.app`。
+
+### 5. Clavue CLI
+
+- **MCP 配置文件**：`~/.clavue/mcp.json`
+- **Skill 目录**：`~/.clavue/skills/gemini-app/SKILL.md`（覆盖同名的 `~/.agents/skills/gemini-app`）
+- **调用上限**：Clavue 单次 MCP 大约 60 秒断开。`setup-agent.sh` 会设置 `GEMINI_APP_MCP_MAX_WAIT_SECONDS=45`，`dispatch` / `followup` 在 45 秒内返回。没写完时结果里有 `task_id`，接着调用 `status(task_id=...)`。
+- **生效方式**：新开一个 `clavue` 会话。可用 `clavue skills list --json` 确认 `gemini-app`。
+- **辅助功能**：勾选实际运行 clavue 的终端。
+
+```bash
+bash scripts/setup-agent.sh --agent clavue
+```
+
+### 6. Grok
+
+- **MCP 配置文件**：`~/.grok/config.toml`
+- **口令规则**：`~/.grok/rules/gapp.md`（每次会话都会读）
+- **Skill**：`~/.grok/skills/gemini-app/SKILL.md`
+- **生效方式**：新开一个 Grok 会话。
+
+```bash
+bash scripts/setup-agent.sh --agent grok
+```
+
+---
+
+## 口令
+
+`gapp` 就是本机 Gemini App。长句仍然可用，例如：「让 Gemini App 用 Neon 模型去 `/Users/me/projects/my-app` 给 `src/parser.py` 补齐单元测试并跑通，做完给我总结」。
+
+| 口令 | 模型 | CLI / MCP `model` |
+| --- | --- | --- |
+| `gapp` | 当前模型 | 不传 |
+| `gappne` | Neon | `ne` 或 `Neon` |
+| `gappcar` | Carbon | `car` 或 `Carbon` |
+| `gapphy` | Hydrogen | `hy` 或 `Hydrogen` |
+
+`gappne /Users/me/projects/my-app 给 src/parser.py 补齐单元测试并跑通，做完给我总结` 等于 `dispatch(dir=/Users/me/projects/my-app, model=Neon, brief_text=给 src/parser.py 补齐单元测试并跑通，做完给我总结)`。
+
+`setup-agent.sh` 会把这段写进 `~/.grok/rules/gapp.md`、`~/.claude/rules/gapp.md`、`~/.cursor/rules/gapp.mdc` 和 `~/.codex/AGENTS.md`。
 
 ---
 

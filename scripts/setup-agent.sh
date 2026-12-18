@@ -17,6 +17,8 @@ usage() {
   codex         接入 Codex CLI / ChatGPT 桌面端（~/.codex/config.toml + ~/.codex/skills/gemini-app + AGENTS.md）
   claude        接入 Claude Code（~/.claude/skills/gemini-app + claude mcp add）
   cursor        接入 Cursor（~/.cursor/mcp.json）
+  clavue        接入 Clavue CLI（~/.clavue/mcp.json + ~/.clavue/skills/gemini-app）
+  grok          接入 Grok（~/.grok/config.toml + ~/.grok/rules/gapp.md）
   all           自动检测本机已安装的宿主并一次性全部接入
 
 选项 / Options:
@@ -174,8 +176,8 @@ PY
   echo "✓ 已写入 Codex MCP: ${cfg}（重启 Codex / ChatGPT 桌面端生效）"
 
   if [[ "$NO_AGENTS_MD" -eq 0 && -f "$SNIPPET_SRC" ]]; then
-    if [[ -f "$agents_md" ]] && grep -Fq "使用 Gemini App 当子代理" "$agents_md"; then
-      echo "✓ $agents_md 已包含 Gemini App 子代理规则（跳过重复追加）"
+    if [[ -f "$agents_md" ]] && grep -Fq "gappne" "$agents_md"; then
+      echo "✓ $agents_md 已包含 gapp 口令（跳过重复追加）"
     else
       if [[ -f "$agents_md" ]]; then
         cp -p "$agents_md" "${agents_md}.bak"
@@ -239,11 +241,166 @@ PY
   echo "✓ 已写入 Cursor MCP: ${cfg}（重启 Cursor 生效）"
 }
 
+setup_clavue() {
+  echo ""
+  echo "--- 配置 Clavue CLI ---"
+  local cfg="$HOME/.clavue/mcp.json"
+  local dest="$HOME/.clavue/skills/gemini-app"
+  local marker="<!-- clavue-mcp-wait -->"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] 将合并写入 $cfg -> mcpServers.gemini-app（GEMINI_APP_MCP_MAX_WAIT_SECONDS=45）"
+    echo "[dry-run] 将安装 Skill 到 $dest，并附上 Clavue 60 秒调用上限说明"
+    return
+  fi
+  mkdir -p "$(dirname "$cfg")" "$dest"
+  "$PYTHON_BIN" - "$cfg" "$PYTHON_BIN" "$MCP_SERVER_PATH" "$MCP_PATH_ENV" <<'PY'
+import json, shutil, sys
+from pathlib import Path
+cfg_path, py_bin, srv_path, env_path = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+data = {}
+if cfg_path.is_file():
+    shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+servers = data.setdefault("mcpServers", {})
+env = {"PATH": env_path, "GEMINI_APP_MCP_MAX_WAIT_SECONDS": "45"}
+servers["gemini-app"] = {
+    "command": py_bin,
+    "args": [srv_path],
+    "env": env,
+}
+cfg_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+PY
+  echo "✓ 已写入 Clavue MCP: ${cfg}"
+  cp -R "$SKILL_SRC/." "$dest/"
+  if ! grep -Fq "$marker" "$dest/SKILL.md"; then
+    cat >> "$dest/SKILL.md" <<'EOF'
+
+<!-- clavue-mcp-wait -->
+## Clavue CLI
+
+Clavue 单次 MCP 调用大约 60 秒就会断开。本机 `~/.clavue/mcp.json` 已设置 `GEMINI_APP_MCP_MAX_WAIT_SECONDS=45`，所以 `dispatch` / `followup` 最迟约 45 秒返回，不会被宿主掐掉后再丢失 `task_id`。
+
+- 返回 `status: "done"`：直接读结果。
+- 返回 `status: "running"` 和 `task_id`：不要重派。接着调用 `status(task_id=...)` 直到完成。
+- 也可以传 `background=true`，大约 2.5 秒拿到 `task_id`。
+- 只用 `dispatch`、`followup`、`status`。不要调用旧版的 `submit`、`wait`、`geminidockd`。
+EOF
+  fi
+  echo "✓ 已安装 Clavue Skill: $dest/SKILL.md（新开 clavue 会话后生效）"
+}
+
+setup_grok() {
+  echo ""
+  echo "--- 配置 Grok ---"
+  local cfg="$HOME/.grok/config.toml"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] 将幂等写入 [mcp_servers.gemini-app] 到 $cfg"
+    return
+  fi
+  if [[ ! -d "$HOME/.grok" ]]; then
+    echo "提示：未找到 ~/.grok，跳过 Grok MCP"
+    return
+  fi
+  mkdir -p "$HOME/.grok"
+  if [[ -f "$cfg" ]]; then
+    cp -p "$cfg" "${cfg}.bak"
+  fi
+  "$PYTHON_BIN" - "$cfg" "$PYTHON_BIN" "$MCP_SERVER_PATH" "$MCP_PATH_ENV" <<'PY'
+import re, sys
+from pathlib import Path
+cfg_path, py_bin, srv_path, env_path = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+text = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
+text = re.sub(r"(?ms)^\[mcp_servers\.gemini-app\.env\]\s*\n.*?(?=^\[|\Z)", "", text)
+text = re.sub(r"(?ms)^\[mcp_servers\.gemini-app\]\s*\n.*?(?=^\[|\Z)", "", text)
+block = (
+    "[mcp_servers.gemini-app]\n"
+    f'command = "{py_bin}"\n'
+    f'args = ["{srv_path}"]\n'
+    "enabled = true\n"
+    "\n"
+    "[mcp_servers.gemini-app.env]\n"
+    f'PATH = "{env_path}"\n'
+)
+cfg_path.write_text(text.rstrip() + "\n\n" + block, encoding="utf-8")
+PY
+  echo "✓ 已写入 Grok MCP: ${cfg}（新开 Grok 会话后生效）"
+}
+
+install_gapp_aliases() {
+  local alias_src="$SKILL_SRC/gapp-alias.md"
+  if [[ ! -f "$alias_src" ]]; then
+    alias_src="$REPO_DIR/skills/gemini-app/gapp-alias.md"
+  fi
+  if [[ ! -f "$alias_src" ]]; then
+    echo "提示：未找到 gapp-alias.md，跳过口令规则"
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] 将安装 gapp / gappne / gappcar / gapphy 口令到已存在的宿主规则目录"
+    return 0
+  fi
+
+  if [[ -d "$HOME/.grok" ]]; then
+    mkdir -p "$HOME/.grok/rules" "$HOME/.grok/skills/gemini-app"
+    cp -f "$alias_src" "$HOME/.grok/rules/gapp.md"
+    if [[ -d "$SKILL_SRC" ]]; then
+      cp -R "$SKILL_SRC/." "$HOME/.grok/skills/gemini-app/"
+    fi
+    echo "✓ 已写入 Grok 口令: $HOME/.grok/rules/gapp.md"
+  fi
+
+  if [[ -d "$HOME/.claude" ]]; then
+    mkdir -p "$HOME/.claude/rules"
+    cp -f "$alias_src" "$HOME/.claude/rules/gapp.md"
+    echo "✓ 已写入 Claude 口令: $HOME/.claude/rules/gapp.md"
+  fi
+
+  if [[ -d "$HOME/.cursor" ]]; then
+    mkdir -p "$HOME/.cursor/rules"
+    {
+      printf '%s\n' "---" "description: gapp 是本机 Gemini App。gappne 用 Neon，gappcar 用 Carbon，gapphy 用 Hydrogen。" "alwaysApply: true" "---" ""
+      cat "$alias_src"
+    } > "$HOME/.cursor/rules/gapp.mdc"
+    echo "✓ 已写入 Cursor 口令: $HOME/.cursor/rules/gapp.mdc"
+  fi
+
+  if [[ "$NO_AGENTS_MD" -eq 0 && -d "$HOME/.codex" ]]; then
+    "$PYTHON_BIN" - "$HOME/.codex/AGENTS.md" "$alias_src" <<'PY'
+import sys
+from pathlib import Path
+path, src = Path(sys.argv[1]), Path(sys.argv[2])
+block = src.read_text(encoding="utf-8").strip() + "\n"
+begin, end = "<!-- GAPP_ALIAS_BEGIN -->", "<!-- GAPP_ALIAS_END -->"
+text = path.read_text(encoding="utf-8") if path.is_file() else ""
+if begin in text and end in text:
+    pre, rest = text.split(begin, 1)
+    _, post = rest.split(end, 1)
+    text = pre.rstrip() + "\n\n" + block + post.lstrip("\n")
+    if not text.endswith("\n"):
+        text += "\n"
+else:
+    if text and not text.endswith("\n"):
+        text += "\n"
+    text = text + ("\n" if text else "") + block
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text(text, encoding="utf-8")
+PY
+    echo "✓ 已写入 Codex 口令: $HOME/.codex/AGENTS.md"
+  fi
+}
+
 case "$AGENT" in
   antigravity) setup_antigravity ;;
   codex) setup_codex ;;
   claude) setup_claude ;;
   cursor) setup_cursor ;;
+  clavue) setup_clavue ;;
+  grok) setup_grok ;;
   all)
     FOUND=0
     if [[ -d "/Applications/Antigravity.app" || -d "$HOME/.gemini/config" ]]; then
@@ -258,17 +415,26 @@ case "$AGENT" in
     if [[ -d "/Applications/Cursor.app" || -d "$HOME/.cursor" ]]; then
       setup_cursor; FOUND=1
     fi
+    if [[ -d "$HOME/.clavue" ]] || command -v clavue >/dev/null 2>&1 || command -v clavue-v1 >/dev/null 2>&1; then
+      setup_clavue; FOUND=1
+    fi
+    if [[ -d "$HOME/.grok" ]] || command -v grok >/dev/null 2>&1; then
+      setup_grok; FOUND=1
+    fi
     if [[ "$FOUND" -eq 0 ]]; then
-      echo "未自动检测到 Antigravity / Codex / Claude Code / Cursor，请显式指定 --agent <target>。" >&2
+      echo "未自动检测到 Antigravity / Codex / Claude Code / Cursor / Clavue / Grok，请显式指定 --agent <target>。" >&2
       exit 1
     fi
     ;;
   *)
-    echo "错误：不支持的 --agent 值 '$AGENT'（可选：antigravity | codex | claude | cursor | all）" >&2
+    echo "错误：不支持的 --agent 值 '$AGENT'（可选：antigravity | codex | claude | cursor | clavue | grok | all）" >&2
     exit 2
     ;;
 esac
 
+install_gapp_aliases
+
 echo ""
 echo "=== 接入完成 ==="
+echo "口令：gapp 沿用当前模型，gappne = Neon，gappcar = Carbon，gapphy = Hydrogen。"
 echo "提示：请重启对应宿主应用以加载新的 MCP 工具，并确保该宿主应用已勾选在「系统设置 → 隐私与安全性 → 辅助功能」中。"

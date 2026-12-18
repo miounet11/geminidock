@@ -3606,6 +3606,11 @@ function run(argv) {
         setup_sh = (repo_root / "scripts" / "setup-agent.sh").read_text(encoding="utf-8")
         self.assertIn("tool_timeout_sec = 3600", example_toml)
         self.assertIn("tool_timeout_sec = 3600", setup_sh)
+        self.assertIn("install_gapp_aliases", setup_sh)
+        alias = (repo_root / "skills" / "gemini-app" / "gapp-alias.md").read_text(encoding="utf-8")
+        self.assertIn("gappne", alias)
+        self.assertIn("gappcar", alias)
+        self.assertIn("gapphy", alias)
 
     def test_explicit_model_flag_passed_to_dispatch_and_recorded_in_state(self):
         """显式传 --model 时应透传给 helper dispatch 并记录实际生效的 model_tier。"""
@@ -3639,6 +3644,22 @@ function run(argv) {
         self.assertEqual(p2.returncode, 0, (p2.stdout, p2.stderr))
         dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
         self.assertEqual([d.get("model") for d in dispatches], ["Neon", "Hydrogen"])
+
+    def test_model_aliases_ne_car_hy_map_to_menu_names(self):
+        """gapp 短名 ne/car/hy 在传给 helper 前换成 Neon/Carbon/Hydrogen，未知名称原样保留。"""
+        env = self._base_env(connected=[self.parent_a])
+        env["GEMINI_APP_DEFAULT_MODEL"] = "ne"
+        runs = [
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--model", "car", "--timeout", "1", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--model", "hy", "--timeout", "1", "--poll", "0.2"],
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--model", "Custom Model", "--timeout", "1", "--poll", "0.2"],
+        ]
+        for cmd in runs:
+            p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, (cmd, p.stdout, p.stderr))
+        dispatches = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual([d.get("model") for d in dispatches], ["Neon", "Carbon", "Hydrogen", "Custom Model"])
 
     def test_mcp_server_exposes_and_forwards_optional_model_param(self):
         """mcp_server.py 保持三工具列表不变，并在 dispatch/followup 上暴露可选 model 参数。"""

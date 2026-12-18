@@ -74,10 +74,12 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
 需要 **Apple Silicon Mac + macOS 15+**、已登录且开通**任务（Task）模式**的 `/Applications/Gemini.app`，建议安装 Xcode CLI Tools（`xcode-select --install`）以本机编译免 Gatekeeper 拦截。
 
 ```bash
-git clone https://github.com/hejingzhouai/geminidock.git
+git clone https://github.com/miounet11/geminidock.git
 cd geminidock
 bash install.sh --add-path
 ```
+
+上游项目是 [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock)。这里在它之上使用口令 `gapp`。
 
 `install.sh` 会将程序安装至 `~/.local/share/geminidock`，本机编译 `gemini-ax-helper`，并创建 `~/.local/bin/geminidock` 与 `~/.local/bin/gemini-app-run` 软链。
 
@@ -92,6 +94,8 @@ bash scripts/setup-agent.sh --agent antigravity
 bash scripts/setup-agent.sh --agent codex
 bash scripts/setup-agent.sh --agent claude
 bash scripts/setup-agent.sh --agent cursor
+bash scripts/setup-agent.sh --agent clavue
+bash scripts/setup-agent.sh --agent grok
 ```
 
 执行完成后，**按 `⌘Q` 完全退出并重开**对应的宿主应用使 `gemini-app` MCP 生效。
@@ -128,6 +132,7 @@ bash scripts/doctor.sh
 | **Codex（CLI / ChatGPT 桌面端）** | `~/.codex/config.toml` | `~/.codex/skills/gemini-app`（软链） | `ChatGPT.app` 或终端 | 默认写入 `tool_timeout_sec = 3600` 并追加 [AGENTS-snippet.md](./AGENTS-snippet.md) |
 | **Claude Code** | `claude mcp add -s user gemini-app` | `~/.claude/skills/gemini-app/SKILL.md` | 运行所在终端 / IDE | 自动通过 `claude` CLI 注册用户级 MCP |
 | **Cursor** | `~/.cursor/mcp.json` | 通用 Skill 目录 | `Cursor.app` | 锁定本机可运行 `python3` 绝对路径与完整 `PATH` |
+| **Clavue CLI** | `~/.clavue/mcp.json` | `~/.clavue/skills/gemini-app/SKILL.md` | 运行所在终端 | 调用上限约 60 秒，接入时把同步等待压到 45 秒；未完成用 `status(task_id=...)` 回收 |
 | **OpenClaw / Alma / 其他** | 标准 stdio `mcp_server.py` 或 CLI | — | 运行所在终端 / 宿主 | 支持 `timeout_min` 别名、并发 `status` 与异步 `background=true` |
 
 ---
@@ -136,7 +141,11 @@ bash scripts/doctor.sh
 
 ### 通过 MCP 口头指挥
 
-重启宿主后直接描述任务即可（例如：*「让 Gemini App 用 Neon 模型去 `/Users/me/projects/my-app` 给 `src/parser.py` 补齐单元测试并跑通，做完给我总结」*）。
+重启宿主后直接说任务。短口令 `gapp` 就是 Gemini App：`gappne` 用 Neon，`gappcar` 用 Carbon，`gapphy` 用 Hydrogen。
+
+`gappne /Users/me/projects/my-app 给 src/parser.py 补齐单元测试并跑通，做完给我总结`
+
+长句也仍然可用：*「让 Gemini App 用 Neon 模型去 `/Users/me/projects/my-app` 给 `src/parser.py` 补齐单元测试并跑通，做完给我总结」*。
 
 | MCP 工具 | 参数 | 行为 |
 | :--- | :--- | :--- |
@@ -200,14 +209,15 @@ geminidock/
 ├── setup-mcp.sh                # 可选 desktop-commander 回环网关部署与 Schema 清洗
 ├── uninstall.sh                # 完整卸载脚本（支持 --dry-run / --all）
 ├── scripts/
-│   ├── setup-agent.sh          # Antigravity / Codex / Claude Code / Cursor 一键幂等接入
+│   ├── setup-agent.sh          # Antigravity / Codex / Claude Code / Cursor / Clavue / Grok 一键幂等接入
+│   ├── restore-host.sh         # 清掉旧版错误规则后按 dispatch / followup / status 重接
 │   └── doctor.sh               # 8 大维度 25 项端到端环境自检脚本
 ├── skills/
-│   ├── gemini-app/SKILL.md     # Gemini App 子代理调用规范
+│   ├── gemini-app/SKILL.md     # gapp 子代理调用规范（gappne / gappcar / gapphy）
 │   └── colab-gpu/SKILL.md      # Colab GPU 算力卸载规范与合规红线
 ├── docs/                       # 安装手册、宿主接入、Colab 指南、联网网关、技术参考与 SVG 图标
 ├── examples/                   # 任务书模板与各宿主 MCP 配置样例
-└── test_*.py                   # 104 项零外部依赖单元测试（兼容系统自带 Python 3.9+）
+└── test_*.py                   # 107 项零外部依赖单元测试（兼容系统自带 Python 3.9+）
 ```
 
 ---
@@ -218,7 +228,7 @@ geminidock/
 # 1. 编译原生 Swift 助手（零警告）
 swiftc -O -framework Cocoa -framework ApplicationServices ax_helper.swift -o gemini-ax-helper
 
-# 2. 在系统自带 Python 3.9+ 运行全量 104 项单元测试
+# 2. 在系统自带 Python 3.9+ 运行全量 107 项单元测试
 /usr/bin/python3 -m unittest test_colab_mcp_bridge.py test_mcp_server.py test_gemini_app_run.py
 
 # 3. 检查 Shell 语法与安装脚本 dry-run
@@ -235,7 +245,7 @@ bash install.sh && bash scripts/doctor.sh
 
 - **合盖或休眠中断长任务**：在 Gemini.app **设置 → 任务** 开启「让此 Mac 保持唤醒状态以运行任务」；长批处理可在接电散热良好时另开终端跑 `caffeinate -dimsu`。
 - **多账号登录需要切号吗**：不需要，自动读取 `account_config` 当前激活账号并严格隔离目录；也可用 `GEMINI_APP_RUN_USER_ALIAS=user2` 显式指定。
-- **如何指定模型**：CLI 传 `--model Neon`、设置 `GEMINI_APP_DEFAULT_MODEL=Neon` 或在 MCP 中传 `model` 参数，后台零弹窗切换；不可用时自动恢复原模型并列出可选模型。
+- **如何指定模型**：口头说 `gappne`（Neon）、`gappcar`（Carbon）、`gapphy`（Hydrogen），或 CLI / MCP 传 `--model ne`、`car`、`hy`。全名 Neon / Carbon / Hydrogen 同样可用，也可设置 `GEMINI_APP_DEFAULT_MODEL=ne`。不可用时自动恢复原模型并列出可选模型。
 - **如何彻底卸载**：运行 `bash uninstall.sh`（加 `--all` 同时清理各宿主中的 `gemini-app` / `colab-mcp` 配置与 Skill）。
 
 | 现象 / 退出码 | 根因 | 处理方式 |
@@ -252,7 +262,7 @@ bash install.sh && bash scripts/doctor.sh
 ## 文档导航
 
 - **安装手册**：[docs/setup.md](./docs/setup.md) — Apple Silicon / macOS 15+、Gatekeeper、各宿主 TCC 权限矩阵与升级卸载
-- **宿主接入**：[docs/agents.md](./docs/agents.md) — Antigravity、Codex、Claude Code、Cursor 配置详情与派活技巧
+- **宿主接入**：[docs/agents.md](./docs/agents.md) — Antigravity、Codex、Claude Code、Cursor、Clavue、Grok 与 gapp 口令
 - **Colab GPU 扩展**：[docs/colab-mcp.md](./docs/colab-mcp.md) — 官方 `colab-mcp` 隔离部署、通用桥接层原理与合规边界
 - **联网与网关**：[docs/network-mcp.md](./docs/network-mcp.md) — `desktop-commander` 网关、17 工具 Schema 清洗与 v1.153+ 说明
 - **技术参考**：[docs/reference.md](./docs/reference.md) — 全部 CLI 子命令、退出码、环境变量、MCP Schema 与零弹窗架构

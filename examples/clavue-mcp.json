@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "gemini-app": {
+      "command": "/usr/bin/python3",
+      "args": [
+        "/Users/<YOUR_USERNAME>/.local/share/geminidock/mcp_server.py"
+      ],
+      "env": {
+        "PATH": "/usr/bin:/opt/homebrew/bin:/usr/local/bin:/Users/<YOUR_USERNAME>/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "GEMINI_APP_MCP_MAX_WAIT_SECONDS": "45"
+      }
+    }
+  }
+}

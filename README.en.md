@@ -71,11 +71,13 @@
 
 ```bash
 # 1. Clone and install (Apple Silicon + macOS 15+, builds Swift AX helper locally)
-git clone https://github.com/hejingzhouai/geminidock.git
+git clone https://github.com/miounet11/geminidock.git
 cd geminidock
 bash install.sh --add-path
 
-# 2. Wire up Antigravity / Codex / Claude Code / Cursor idempotently (.bak backups created)
+# 2. Wire up Antigravity / Codex / Claude Code / Cursor / Clavue / Grok idempotently (.bak backups created)
+#    Speech: gapp (current model), gappne (Neon), gappcar (Carbon), gapphy (Hydrogen).
+#    CLI: --model ne|car|hy. Upstream project: https://github.com/hejingzhouai/geminidock
 bash scripts/setup-agent.sh --agent all
 
 # 3. Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility

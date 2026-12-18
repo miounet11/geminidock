@@ -2,6 +2,13 @@
 
 本项目所有重要变更均记录于此。
 
+## [1.5.0] - 2026-12-18
+
+### 新增
+- **gapp 口令**：`gapp` 沿用当前模型，`gappne` = Neon，`gappcar` = Carbon，`gapphy` = Hydrogen。CLI 与 MCP 的 `--model ne` / `car` / `hy` 在调用助手前换成菜单全名。
+- **Clavue CLI 与 Grok 接入**：`setup-agent.sh --agent clavue|grok|all` 写入官方 `dispatch` / `followup` / `status`。Clavue 同步等待压到 45 秒，避免 60 秒调用上限掐掉 `task_id`。
+- **`geminidock restore`**：清掉旧版命令前缀规则和工具缓存后，按官方用法重新接入宿主。
+
 ## [1.4.0] - 2026-12-16
 
 ### 新增

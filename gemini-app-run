@@ -14,6 +14,7 @@ gemini-app-run: 把本机 /Applications/Gemini.app 任务模式当作纯后台 C
   gemini-app-run check
   gemini-app-run dump
   gemini-app-run dismiss-backup-prompt
+  gemini-app-run restore [--dry-run]
 """
 
 from __future__ import annotations
@@ -1288,6 +1289,24 @@ def check_result_done(result_path: Path) -> tuple[bool, str]:
     return False, f"result.md 已生成但尚未写完（当前末行：{last[:60]}）"
 
 
+MODEL_ALIASES = {
+    "ne": "Neon",
+    "neon": "Neon",
+    "car": "Carbon",
+    "carbon": "Carbon",
+    "hy": "Hydrogen",
+    "hydrogen": "Hydrogen",
+}
+
+
+def canonical_model_name(name: str) -> str:
+    """Map gapp shorthand to the Gemini.app menu name. Unknown names pass through."""
+    text = (name or "").strip()
+    if not text:
+        return ""
+    return MODEL_ALIASES.get(text.lower(), text)
+
+
 def detect_brief_model_tier(brief_path: Path) -> str:
     """根据任务书首行是否含 [重] 或 [方案] 决定期望档位：strongest 或 default。"""
     env_first = os.environ.get("GEMINI_APP_BRIEF_FIRST_LINE", "").strip()
@@ -2396,7 +2415,9 @@ def cmd_run(args) -> int:
 
     target_conv_id = (getattr(args, "conv_id", None) or "").strip()
     prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
-    effective_model = (getattr(args, "model", None) or "").strip() or os.environ.get("GEMINI_APP_DEFAULT_MODEL", "").strip()
+    effective_model = canonical_model_name(
+        (getattr(args, "model", None) or "").strip() or os.environ.get("GEMINI_APP_DEFAULT_MODEL", "").strip()
+    )
     requested_model_tier = effective_model or detect_brief_model_tier(brief_dst)
     model_probe = probe_model_tier() if (requested_model_tier == "strongest" or os.environ.get("GEMINI_APP_PROBE_MODEL") == "1") else {"model_readable": False, "model_tier": "", "message": "default_tier_no_probe"}
     if requested_model_tier == "strongest" and not model_probe.get("model_readable"):
@@ -3446,7 +3467,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
-    p.add_argument("--model", help="指定 Gemini.app 使用的模型名称（如 Neon / Hydrogen），不传则读取 GEMINI_APP_DEFAULT_MODEL 或沿用界面当前模型")
+    p.add_argument("--model", help="指定 Gemini.app 模型。全名 Neon / Carbon / Hydrogen，短名 ne / car / hy（口头口令 gappne / gappcar / gapphy）。不传则读取 GEMINI_APP_DEFAULT_MODEL 或沿用当前模型")
     p.add_argument("--conv-id", help="指定复用或检查的会话 ID（followup 追问或 conv-health / rename-conv 使用）")
     p.add_argument("--conv-title", help="派发后把侧栏会话改成的标题（≤28 字）")
     p.add_argument("--title", help="配合 rename-conv 子命令使用的目标标题")
@@ -3465,6 +3486,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "restore":
+        here = os.path.dirname(os.path.realpath(__file__))
+        script = os.path.join(here, "scripts", "restore-host.sh")
+        if not os.path.isfile(script):
+            eprint(f"错误：找不到恢复脚本 {script}")
+            return 2
+        os.execv("/bin/bash", ["bash", script, *sys.argv[2:]])
     parser = build_parser()
     args = parser.parse_args()
 

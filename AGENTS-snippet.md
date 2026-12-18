@@ -1,4 +1,6 @@
-## 使用 Gemini App 当子代理（gemini-app-run）
+## 使用 gapp（Gemini App）当子代理（gemini-app-run）
+
+用户口令：`gapp` 沿用当前模型，`gappne` = Neon，`gappcar` = Carbon，`gapphy` = Hydrogen。`gappne <项目绝对路径> <任务>` 等于 `dispatch(dir, model=Neon, brief_text)`。
 
 需要把独立的编码、测试、排查任务交给本机 `/Applications/Gemini.app`（Task 模式）执行时：
 
