@@ -2,6 +2,15 @@
 
 本项目所有重要变更均记录于此。
 
+## [1.5.1] - 2026-12-29
+
+### 合并上游 v1.4.5
+- 合并 [hejingzhouai/geminidock](https://github.com/hejingzhouai/geminidock) `v1.4.5`（`e0f7c71`），纳入 v1.4.3–v1.4.5 稳定性修复，同时完整保留本分叉的 gapp 口令、Clavue / Grok 接入与 `geminidock restore`。
+- **MCP 参数与状态**：后台进程已退出时 `status` 回报 `exited`；可选参数显式 `null` 回退默认值；非法参数返回 JSON-RPC `-32602`。Clavue 的 `GEMINI_APP_MCP_MAX_WAIT_SECONDS=45` 同步等待上限继续生效。
+- **安装与辅助功能**：`install.sh` 支持在安装目录内安全原地重跑；收窄 Accessibility 扫描范围，降低 macOS 27.3 上的 stderr 噪音（`ax_helper.swift`、`install.sh`、`setup-mcp.sh`）。
+- **空 MCP 配置**：空文件按 `{}` 处理；损坏 JSON 先备份再明确报错。Clavue 的 `~/.clavue/mcp.json` 使用同一套规则。
+- **锁屏与唤醒**：免密屏保/熄屏宽限期内可安全唤醒，真密码锁屏则停止；修复 exit 11 唤醒竞态；长命令期间防二次息屏；失败时保留锁屏/休眠诊断。
+
 ## [1.5.0] - 2026-12-18
 
 ### 新增

@@ -1,6 +1,8 @@
 # GeminiDock 使用说明
 
-本机 Gemini App 叫做 **gapp**。日常派活按下面的最佳实践。文件夹连接、联网网关和规则放哪里，见后文。
+本机 Gemini App 叫做 **gapp**。当前分叉版本是 **v1.5.1**：在上游 [hejingzhouai/geminidock v1.4.5](https://github.com/hejingzhouai/geminidock) 稳定性修复之上，保留 gapp 口令、Clavue / Grok 接入和 `geminidock restore`。日常派活按下面的最佳实践。文件夹连接、联网网关和规则放哪里，见后文。
+
+合并升级后，在仓库目录重跑 `bash install.sh --add-path`，再执行 `geminidock restore`，然后完全退出并重开宿主。
 
 > 网关原理与 Gemini App v1.153+ 的 Task 模式边界见 [docs/network-mcp.md](docs/network-mcp.md)。任务书模板见 [examples/brief-template.md](examples/brief-template.md)。
 

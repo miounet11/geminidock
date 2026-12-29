@@ -22,7 +22,7 @@
 ## 2. 安装核心程序
 
 ```bash
-git clone https://github.com/hejingzhouai/geminidock.git
+git clone https://github.com/miounet11/geminidock.git
 cd geminidock
 bash install.sh --add-path
 ```
@@ -67,6 +67,10 @@ open -R ~/.local/share/geminidock/gemini-ax-helper
 | **Codex CLI / Claude Code**（系统终端） | `/System/Applications/Utilities/Terminal.app` |
 | **VS Code** 集成终端 | `/Applications/Visual Studio Code.app` |
 | **Cursor**（MCP 或集成终端） | `/Applications/Cursor.app` |
+
+### macOS 27.3+ 按应用授权说明
+
+macOS 27.3 将旧版全局辅助功能拆分出按应用粒度的 **「系统与 App 保护覆盖」**。`gemini-ax-helper` 在 macOS 27.3+ 下会自动校验针对 `com.google.GeminiMacOS`（`Gemini.app`）的定向授权，因此你可以仅将权限限定给 `Gemini.app`，无需开启全局控制。若仍报退出码 `10`，请在 **系统设置 → 隐私与安全性** 同时检查「辅助功能」与「系统与 App 保护覆盖」两个分组。
 
 ### 高发踩坑：宿主应用升级后「开关亮着但仍报退出码 10」
 
