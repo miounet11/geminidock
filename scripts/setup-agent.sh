@@ -110,7 +110,12 @@ cfg_path, py_bin, srv_path, env_path = Path(sys.argv[1]), sys.argv[2], sys.argv[
 data = {}
 if cfg_path.is_file():
     shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw = cfg_path.read_text(encoding="utf-8").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
     if not isinstance(data, dict):
         data = {}
 servers = data.setdefault("mcpServers", {})
@@ -227,7 +232,12 @@ cfg_path, py_bin, srv_path, env_path = Path(sys.argv[1]), sys.argv[2], sys.argv[
 data = {}
 if cfg_path.is_file():
     shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw = cfg_path.read_text(encoding="utf-8").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
     if not isinstance(data, dict):
         data = {}
 servers = data.setdefault("mcpServers", {})
@@ -249,7 +259,7 @@ setup_clavue() {
   local marker="<!-- clavue-mcp-wait -->"
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] 将合并写入 $cfg -> mcpServers.gemini-app（GEMINI_APP_MCP_MAX_WAIT_SECONDS=45）"
-    echo "[dry-run] 将安装 Skill 到 $dest，并附上 Clavue 60 秒调用上限说明"
+    echo "[dry-run] 将安装 Skill 到 ${dest}，并附上 Clavue 60 秒调用上限说明"
     return
   fi
   mkdir -p "$(dirname "$cfg")" "$dest"
@@ -260,10 +270,12 @@ cfg_path, py_bin, srv_path, env_path = Path(sys.argv[1]), sys.argv[2], sys.argv[
 data = {}
 if cfg_path.is_file():
     shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-    except Exception:
-        data = {}
+    raw = cfg_path.read_text(encoding="utf-8").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
     if not isinstance(data, dict):
         data = {}
 servers = data.setdefault("mcpServers", {})

@@ -338,7 +338,12 @@ cfg_path, py_bin, bridge_path, env_path, colab_bin, cli_bin = Path(sys.argv[1]),
 data = {}
 if cfg_path.is_file():
     shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw = cfg_path.read_text(encoding="utf-8").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
     if not isinstance(data, dict):
         data = {}
 servers = data.setdefault("mcpServers", {})
@@ -445,7 +450,12 @@ cfg_path, py_bin, bridge_path, env_path, colab_bin, cli_bin = Path(sys.argv[1]),
 data = {}
 if cfg_path.is_file():
     shutil.copy2(cfg_path, cfg_path.with_suffix(".json.bak"))
-    data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    raw = cfg_path.read_text(encoding="utf-8").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SystemExit(f"错误：配置文件不是有效 JSON，原文件已备份至 {cfg_path.with_suffix('.json.bak')}: {exc}")
     if not isinstance(data, dict):
         data = {}
 servers = data.setdefault("mcpServers", {})

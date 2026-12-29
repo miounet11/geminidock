@@ -29,7 +29,7 @@
     <img src="https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg" alt="macOS CI" />
   </a>
   <a href="./CHANGELOG.md">
-    <img src="https://img.shields.io/badge/Version-v1.4.0-1a1a17?style=flat-square" alt="Version v1.4.0" />
+    <img src="https://img.shields.io/badge/Version-v1.5.1-1a1a17?style=flat-square" alt="Version v1.5.1" />
   </a>
   <a href="./docs/setup.md">
     <img src="https://img.shields.io/badge/macOS-15%2B%20%C2%B7%20Apple%20Silicon-4e4d49?style=flat-square" alt="macOS 15+ Apple Silicon" />
@@ -49,7 +49,7 @@
 
 ---
 
-**GeminiDock (`v1.4.0`)** is an MIT-licensed local subagent bridge for **Antigravity**, **Codex (CLI & ChatGPT Desktop)**, **Claude Code**, **Cursor**, and **OpenClaw**. It never intercepts traffic, extracts cookies/tokens, or proxies third-party APIs — it strictly uses macOS Accessibility APIs (`AXUIElement`) with a pre-warmed **reusable conversation pool** to delegate coding, unit tests, documentation, and repo research to your locally signed-in `/Applications/Gemini.app` and collect `<project>/.gemini-task/<id>/result.md` without stealing focus or touching your clipboard.
+**GeminiDock** is an MIT-licensed local subagent bridge for **Antigravity**, **Codex (CLI & ChatGPT Desktop)**, **Claude Code**, **Cursor**, and **OpenClaw**. It never intercepts traffic, extracts cookies/tokens, or proxies third-party APIs — it strictly uses macOS Accessibility APIs (`AXUIElement`) with a pre-warmed **reusable conversation pool** to delegate coding, unit tests, documentation, and repo research to your locally signed-in `/Applications/Gemini.app` and collect `<project>/.gemini-task/<id>/result.md` without stealing focus or touching your clipboard.
 
 > [!IMPORTANT]
 > **Platform Requirements**: Because Google's official `/Applications/Gemini.app` is `arm64`-only on macOS 15+, the core bridge **requires Apple Silicon (M1–M4+) and macOS 15 (Sequoia)+**. Intel Macs and Windows are not supported for `Gemini.app` dispatch (Windows users can look at Gemini Web workflows like [GemLatch](https://github.com/DicSeek/gemlatch)). The optional [Colab GPU extension](./docs/colab-mcp.md) does not require `Gemini.app` and works on Intel Macs and Linux as well.
@@ -81,6 +81,7 @@ bash install.sh --add-path
 bash scripts/setup-agent.sh --agent all
 
 # 3. Grant Accessibility permission in System Settings -> Privacy & Security -> Accessibility
+#    (On macOS 27.3+, app-scoped System & App Protection Override grants limited to Gemini.app are supported)
 #    Add ~/.local/share/geminidock/gemini-ax-helper AND your host app(s):
 #    Antigravity.app / ChatGPT.app (Codex) / Cursor.app / Terminal / Warp / iTerm2
 #    (If a host app was updated, remove with '-' and re-add with '+')
@@ -121,7 +122,7 @@ geminidock/
 ├── skills/                 # gemini-app & colab-gpu Agent Skills
 ├── docs/                   # Setup, host agents, Colab GPU, network gateway & CLI/MCP reference
 ├── examples/               # Brief template & host MCP config examples
-└── test_*.py               # 104 zero-dependency unit tests (stock Python 3.9+ verified)
+└── test_*.py               # 118 zero-dependency unit tests (stock Python 3.9+ verified)
 ```
 
 ---

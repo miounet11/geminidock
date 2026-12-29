@@ -29,7 +29,7 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
     <img src="https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg" alt="macOS CI" />
   </a>
   <a href="./CHANGELOG.md">
-    <img src="https://img.shields.io/badge/Version-v1.4.0-1a1a17?style=flat-square" alt="Version v1.4.0" />
+    <img src="https://img.shields.io/badge/Version-v1.5.1-1a1a17?style=flat-square" alt="Version v1.5.1" />
   </a>
   <a href="./docs/setup.md">
     <img src="https://img.shields.io/badge/macOS-15%2B%20%C2%B7%20Apple%20Silicon-4e4d49?style=flat-square" alt="macOS 15+ Apple Silicon" />
@@ -49,7 +49,7 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
 
 ---
 
-**GeminiDock（`v1.4.0`）** 是 MIT 开源的本地子代理桥接工具。它不抓包、不反代、不提取 Cookie/Token，仅通过 macOS 官方辅助功能 API（`AXUIElement`）与预建的**复用会话池**，把独立编码、写测试、文档与仓内调研任务后台投递给本机已登录的 `/Applications/Gemini.app`，自动回收 `<项目>/.gemini-task/<id>/result.md` 并支持在同一对话内追问——全程不抢前台、不盖窗口、不动鼠标键盘与剪贴板。
+**GeminiDock** 是 MIT 开源的本地子代理桥接工具。它不抓包、不反代、不提取 Cookie/Token，仅通过 macOS 官方辅助功能 API（`AXUIElement`）与预建的**复用会话池**，把独立编码、写测试、文档与仓内调研任务后台投递给本机已登录的 `/Applications/Gemini.app`，自动回收 `<项目>/.gemini-task/<id>/result.md` 并支持在同一对话内追问——全程不抢前台、不盖窗口、不动鼠标键盘与剪贴板。
 
 > [!IMPORTANT]
 > **平台限制**：核心功能强依赖 Google 官方 macOS 客户端 `/Applications/Gemini.app`，因此**仅支持 Apple Silicon（M1–M4+ `arm64`）与 macOS 15 (Sequoia)+**，不支持 Intel x86 Mac，暂不支持 Windows（Windows 用户可参考基于 Gemini 网页端的方案，如 [GemLatch](https://github.com/DicSeek/gemlatch)）。可选的 [Colab GPU 扩展](./docs/colab-mcp.md) 不依赖 `Gemini.app`，可在 Intel Mac / Linux 单独使用。
@@ -108,7 +108,8 @@ bash scripts/setup-agent.sh --agent grok
 2. 实际发起调用的宿主应用（`Antigravity.app` / `ChatGPT.app` / `Cursor.app` / 终端应用）
 
 > [!TIP]
-> 若宿主应用曾升级版本且开关已亮但仍报退出码 `10`，选中该应用点左下角 **`-` 删除再 `+` 重加**即可刷新 macOS TCC 签名记录。
+> - **macOS 27.3+**：系统将全局辅助功能拆分出按应用授权（「系统与 App 保护覆盖」），支持仅限定授权给 `Gemini.app`（`gemini-ax-helper` 已自动适配，无需放开全局控制）。
+> - **应用升级后报错**：若宿主应用曾升级版本且开关已亮但仍报退出码 `10`，选中该应用点左下角 **`-` 删除再 `+` 重加**即可刷新 macOS TCC 签名记录。
 
 ### 4. 连接项目父目录、预建槽位并自检
 
@@ -219,7 +220,7 @@ geminidock/
 │   └── colab-gpu/SKILL.md      # Colab GPU 算力卸载规范与合规红线
 ├── docs/                       # 安装手册、宿主接入、Colab 指南、联网网关、技术参考与 SVG 图标
 ├── examples/                   # 任务书模板与各宿主 MCP 配置样例
-└── test_*.py                   # 107 项零外部依赖单元测试（兼容系统自带 Python 3.9+）
+└── test_*.py                   # 118 项零外部依赖单元测试（兼容系统自带 Python 3.9+）
 ```
 
 ---
@@ -230,7 +231,7 @@ geminidock/
 # 1. 编译原生 Swift 助手（零警告）
 swiftc -O -framework Cocoa -framework ApplicationServices ax_helper.swift -o gemini-ax-helper
 
-# 2. 在系统自带 Python 3.9+ 运行全量 107 项单元测试
+# 2. 在系统自带 Python 3.9+ 运行全量 118 项单元测试
 /usr/bin/python3 -m unittest test_colab_mcp_bridge.py test_mcp_server.py test_gemini_app_run.py
 
 # 3. 检查 Shell 语法与安装脚本 dry-run
