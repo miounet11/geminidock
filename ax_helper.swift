@@ -47,6 +47,8 @@ let kSkipPostWaitQuickVerifySec: Double = 0.3 // 依据: 12-11 并发锁优化�
 let kBackupPromptDismissWaitSec: Double = 2.0 // 依据: 后台 AXPress「继续」后等待备份上限卡片消失确认; 实测: AXPress 后 SwiftUI 卡片 0.2-0.5s 移除; 未验证: 高负载极限刷新耗时
 let kMaxReuseScanCandidates = 15 // 依据: 侧边栏复用扫描候选上限,平衡冷启动发现成功率与派发耗时; 实测: 15 条以内扫描 <2s; 未验证: 超长历史列表场景
 let kSidebarToggleTimeoutSec: Double = 1.5 // 依据: 侧边栏折叠时后台按 sidebar_toggle 等待会话列表出现; 实测: 0.2-0.4s 展开; 未验证: 高负载极限耗时
+let kSidebarGroupExpandTimeoutSec: Double = 3.0 // 依据: 「全部/All」会话分组收起或动画中展开后等待会话按钮出现; 对齐 ninehills 3s 等待
+let kSidebarGroupExpandRetryUs: UInt32 = 180_000 // 依据: 分组展开动画未完成时再读一次侧栏，180ms 覆盖常见收起/展开过渡
 let kConvSwitchTimeoutSec: Double = 1.5 // 依据: 侧边栏 AXPress 切换会话后等待输入区与挂载标签就绪; 实测: 0.25-0.5s 渲染完成; 未验证: 长对话渲染上限
 let kSidebarScrollParentMaxHops = 12 // 依据: 从 sidebar.conversation 按钮沿 AXParent 向上找侧栏 AXScrollArea 的最大层数; 未验证: 大版本嵌套加深时需调大
 let kSidebarScrollStep: Double = 0.08 // 依据: 侧栏懒加载每屏约 20 条,按 0.08 步进约 13 步覆盖全表且相邻屏有重叠不漏项; 未验证: 超过 300 条会话时需调小步长
@@ -100,6 +102,10 @@ struct JSONResult: Codable {
     var press_fallback_selected: Bool?
     var stopped: Bool?
     var tool_allowed: String?
+    var folder_approved: Bool?
+    var auto_approve_decision: String?
+    var auto_approve_reason: String?
+    var sidebar_group_expanded: Bool?
     var renamed: Bool?
     var conv_title: String?
     var model_tier: String?
@@ -1363,17 +1369,83 @@ func hasAnySidebarConversation(_ mw: AXUIElement) -> Bool {
     }) != nil
 }
 
-func ensureSidebarVisible(_ axApp: AXUIElement) -> Bool {
+func isCollapsedDisclosureValue(_ value: String) -> Bool {
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return trimmed == "已收起" || trimmed == "collapsed"
+}
+
+func isConversationGroupLabel(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = trimmed.lowercased()
+    return trimmed == "全部" || lower == "all" || trimmed.contains("全部") || lower == "all conversations"
+}
+
+func collapsedConversationGroupButton(_ mw: AXUIElement) -> AXUIElement? {
+    let root = findSidebarContainer(mw) ?? mw
+    if let filter = axFind(root, maxDepth: 12, pred: { axString($0, "AXIdentifier") == "sidebar.taskFilterMenu" }),
+       let parent = axParent(filter) {
+        if let sibling = axChildren(parent).first(where: { el in
+            !CFEqual(el, filter)
+                && axString(el, kAXRoleAttribute) == "AXButton"
+                && isCollapsedDisclosureValue(axString(el, kAXValueAttribute))
+        }) {
+            return sibling
+        }
+    }
+    return axFind(root, maxDepth: 12, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        guard isCollapsedDisclosureValue(axString(el, kAXValueAttribute)) else { return false }
+        let desc = axString(el, kAXDescriptionAttribute)
+        let title = axString(el, kAXTitleAttribute)
+        return isConversationGroupLabel(desc) || isConversationGroupLabel(title)
+    })
+}
+
+@discardableResult
+func expandCollapsedConversationGroupIfNeeded(_ axApp: AXUIElement) -> Bool {
     guard let mw = getMainWindow(axApp) else { return false }
-    if hasAnySidebarConversation(mw) { return true }
-    if let toggle = axFind(mw, maxDepth: 10, pred: { axString($0, "AXIdentifier") == "sidebar_toggle" }) {
-        axPress(toggle)
-        return waitUntil(timeoutSec: kSidebarToggleTimeoutSec, intervalMs: 80) {
+    if hasAnySidebarConversation(mw) && collapsedConversationGroupButton(mw) == nil {
+        return false
+    }
+    guard let button = collapsedConversationGroupButton(mw) else { return false }
+    axPress(button)
+    let expanded = waitUntil(timeoutSec: kSidebarGroupExpandTimeoutSec, intervalMs: 80) {
+        guard let w = getMainWindow(axApp) else { return false }
+        return hasAnySidebarConversation(w) && collapsedConversationGroupButton(w) == nil
+    }
+    if expanded { return true }
+    usleep(kSidebarGroupExpandRetryUs)
+    guard let wRetry = getMainWindow(axApp) else { return false }
+    if hasAnySidebarConversation(wRetry) { return true }
+    if let again = collapsedConversationGroupButton(wRetry) {
+        axPress(again)
+        return waitUntil(timeoutSec: kSidebarGroupExpandTimeoutSec, intervalMs: 80) {
             guard let w = getMainWindow(axApp) else { return false }
             return hasAnySidebarConversation(w)
         }
     }
-    return false
+    return hasAnySidebarConversation(wRetry)
+}
+
+func ensureSidebarVisible(_ axApp: AXUIElement) -> Bool {
+    guard let mw = getMainWindow(axApp) else { return false }
+    if !hasAnySidebarConversation(mw) {
+        if let toggle = axFind(mw, maxDepth: 10, pred: { axString($0, "AXIdentifier") == "sidebar_toggle" }) {
+            axPress(toggle)
+            _ = waitUntil(timeoutSec: kSidebarToggleTimeoutSec, intervalMs: 80) {
+                guard let w = getMainWindow(axApp) else { return false }
+                return hasAnySidebarConversation(w) || collapsedConversationGroupButton(w) != nil
+            }
+        }
+    }
+    _ = expandCollapsedConversationGroupIfNeeded(axApp)
+    if let wNow = getMainWindow(axApp), hasAnySidebarConversation(wNow) {
+        return true
+    }
+    usleep(kSidebarGroupExpandRetryUs)
+    _ = expandCollapsedConversationGroupIfNeeded(axApp)
+    guard let wAfter = getMainWindow(axApp) else { return false }
+    return hasAnySidebarConversation(wAfter)
 }
 
 func isSidebarItemNeedsAttention(_ desc: String) -> Bool {
@@ -2071,6 +2143,14 @@ func withBackgroundFolderMenu<T>(
     return (true, val, nil)
 }
 
+func allowBtnPresent(_ sheet: AXUIElement) -> Bool {
+    return axFind(sheet, maxDepth: 6, pred: { el in
+        let id = axString(el, "AXIdentifier")
+        let d = axString(el, kAXDescriptionAttribute)
+        return (id == "action-button-1" && (d == "允许" || d == "Allow")) || d == "允许" || d == "Allow"
+    }) != nil
+}
+
 func handleAllowSheetIfPresent(_ axApp: AXUIElement, expectedBase: String) -> (ok: Bool, error: String?) {
     var sheetEl: AXUIElement? = nil
     _ = waitUntil(timeoutSec: 3.0, intervalMs: 60) {
@@ -2088,16 +2168,19 @@ func handleAllowSheetIfPresent(_ axApp: AXUIElement, expectedBase: String) -> (o
         axFindAll(sheet, maxDepth: 5, pred: { axString($0, kAXRoleAttribute) == "AXStaticText" }, out: &texts)
         let msg = texts.map { axString($0, kAXValueAttribute) }.filter { !$0.isEmpty }.joined(separator: " ")
 
+        let sheetMatchesTarget = msg.contains(expectedBase) || msg.contains("“\(expectedBase)”") || msg.contains("\"\(expectedBase)\"")
         if let allowBtn = axFind(sheet, maxDepth: 6, pred: { el in
             let id = axString(el, "AXIdentifier")
             let d = axString(el, kAXDescriptionAttribute)
             return (id == "action-button-1" && (d == "允许" || d == "Allow")) || d == "允许" || d == "Allow"
-        }) {
+        }), sheetMatchesTarget {
             axPress(allowBtn)
             _ = waitUntil(timeoutSec: 3.0, intervalMs: 60) {
                 guard let w = getMainWindow(axApp) else { return false }
                 return hasSelectedFolderChip(w, expectedName: expectedBase)
             }
+        } else if allowBtnPresent(sheet) && !sheetMatchesTarget {
+            return (false, "文件夹授权弹窗与目标目录「\(expectedBase)」不匹配，已拒绝自动允许：\(msg.isEmpty ? "未知弹窗提示" : msg)")
         } else {
             if let okAlertBtn = axFind(sheet, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXButton" }) {
                 axPress(okAlertBtn)
@@ -2681,6 +2764,36 @@ if cmd == "plan-desktop-restore" {
         gemini_prev_state: geminiState,
         restore_steps: steps,
         restore_sec: 0.0
+    ))
+}
+
+if cmd == "self-test-folder-match" {
+    var dialog = ""
+    var targetDir = ""
+    var mountDir = ""
+    var i = 1
+    while i < args.count {
+        if args[i] == "--dialog", i + 1 < args.count {
+            dialog = args[i + 1]
+            i += 2
+        } else if args[i] == "--target-dir", i + 1 < args.count {
+            targetDir = args[i + 1]
+            i += 2
+        } else if args[i] == "--mount-dir", i + 1 < args.count {
+            mountDir = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let (matched, reason) = permissionPromptMatchesTask(dialog, targetDir: targetDir, mountDir: mountDir)
+    emitAndExit(JSONResult(
+        ok: true,
+        code: 0,
+        message: reason,
+        folder_approved: matched,
+        auto_approve_decision: matched ? "approved" : "skipped",
+        auto_approve_reason: reason
     ))
 }
 
@@ -3616,6 +3729,66 @@ func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool 
     return isAllowConfirmationButtonLabel(title) || isAllowConfirmationButtonLabel(desc)
 }
 
+func normalizePromptText(_ text: String) -> String {
+    return text.replacingOccurrences(of: "\u{2068}", with: "")
+        .replacingOccurrences(of: "\u{2069}", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func collectWindowPromptText(_ window: AXUIElement) -> String {
+    var texts: [String] = []
+    collectNonSidebarTexts(window, maxDepth: 18, out: &texts)
+    var groups: [AXUIElement] = []
+    axFindAll(window, maxDepth: 16, pred: { axString($0, kAXRoleAttribute) == "AXGroup" }, out: &groups)
+    for group in groups {
+        let desc = axString(group, kAXDescriptionAttribute)
+        if !desc.isEmpty { texts.append(desc) }
+    }
+    return texts.joined(separator: "\n")
+}
+
+func permissionPromptMatchesTask(_ dialogText: String, targetDir: String, mountDir: String) -> (Bool, String) {
+    let text = normalizePromptText(dialogText)
+    if text.isEmpty { return (false, "empty_dialog") }
+    var tokens: [String] = []
+    for raw in [targetDir, mountDir] {
+        let path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if path.isEmpty { continue }
+        if !tokens.contains(path) { tokens.append(path) }
+        let base = URL(fileURLWithPath: path).lastPathComponent
+        if !base.isEmpty && !tokens.contains(base) { tokens.append(base) }
+    }
+    if tokens.isEmpty { return (false, "missing_target_dir") }
+    let lowered = text.lowercased()
+    let markers = ["访问权限", "访问", "文件夹", "目录", "access to", "permission", "folder", "directory"]
+    let accessish = markers.contains { text.contains($0) || lowered.contains($0) }
+    var matched: [String] = []
+    for tok in tokens {
+        let quoted = text.contains("“\(tok)”") || text.contains("\"\(tok)\"") || text.contains("「\(tok)」") || text.contains("『\(tok)』") || text.contains("'\(tok)'")
+        let isPath = tok.contains("/") || tok.contains("\\")
+        if quoted || (isPath && text.contains(tok)) { matched.append(tok) }
+    }
+    if !matched.isEmpty { return (true, "matched:\(matched[0])") }
+    if accessish { return (false, "folder_prompt_missing_target_dir") }
+    return (false, "no_directory_match")
+}
+
+func findFolderAllowButton(_ window: AXUIElement, targetDir: String, mountDir: String) -> AXUIElement? {
+    let content = findContentContainer(window) ?? window
+    let promptText = collectWindowPromptText(content)
+    let (matched, _) = permissionPromptMatchesTask(promptText, targetDir: targetDir, mountDir: mountDir)
+    guard matched else { return nil }
+    return axFind(content, maxDepth: 16, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton",
+              axBool(el, kAXEnabledAttribute) == true else { return false }
+        return isAllowConfirmationButton(
+            id: axString(el, "AXIdentifier"),
+            title: axString(el, kAXTitleAttribute),
+            desc: axString(el, kAXDescriptionAttribute)
+        )
+    })
+}
+
 func allowToolConfirmation(_ window: AXUIElement) -> String? {
     // 依据: 与 conv-status 的会话正文 AX 扫描同深度。只在含标题和按钮的紧邻容器按。
     let promptDepth = 18
@@ -3663,6 +3836,11 @@ func allowToolConfirmation(_ window: AXUIElement) -> String? {
 if cmd == "conv-status" {
     var convId = ""
     var allowTool = false
+    var autoApprove = false
+    var autoApproveOptOut = false
+    var targetDir = ""
+    var mountDir = ""
+    var taskPrompt = ""
     var i = 1
     while i < args.count {
         if args[i] == "--conv-id", i + 1 < args.count {
@@ -3671,6 +3849,21 @@ if cmd == "conv-status" {
         } else if args[i] == "--allow-tool-confirmation" {
             allowTool = true
             i += 1
+        } else if args[i] == "--auto-approve" {
+            autoApprove = true
+            i += 1
+        } else if args[i] == "--auto-approve-opt-out" {
+            autoApproveOptOut = true
+            i += 1
+        } else if args[i] == "--target-dir", i + 1 < args.count {
+            targetDir = args[i + 1]
+            i += 2
+        } else if args[i] == "--mount-dir", i + 1 < args.count {
+            mountDir = args[i + 1]
+            i += 2
+        } else if args[i] == "--task-prompt", i + 1 < args.count {
+            taskPrompt = args[i + 1]
+            i += 2
         } else {
             i += 1
         }
@@ -3766,7 +3959,10 @@ if cmd == "conv-status" {
     let sel = isElementOrRowSelected(item.element)
     let isSelected = sel.btnSelected || sel.btnValueSelected || sel.parentRowSelected
     var toolAllowed: String?
-    if needsAttention && allowTool {
+    var folderApproved = false
+    var autoApproveDecision: String?
+    var autoApproveReason: String?
+    if needsAttention && (allowTool || autoApprove || autoApproveOptOut) {
         if !isSelected { axPress(item.element) }
         let selected = waitUntil(timeoutSec: kConvSwitchTimeoutSec) {
             guard let window = getMainWindow(axApp),
@@ -3775,7 +3971,41 @@ if cmd == "conv-status" {
             return state.btnSelected || state.btnValueSelected || state.parentRowSelected
         }
         if selected, let window = getMainWindow(axApp) {
-            toolAllowed = allowToolConfirmation(window)
+            let promptText = collectWindowPromptText(window)
+            let promptNeedle = String(taskPrompt.prefix(48)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let authorizedContext = taskPrompt.isEmpty
+                || promptText.contains(".gemini-task/")
+                || (!promptNeedle.isEmpty && promptText.contains(promptNeedle))
+                || (!targetDir.isEmpty && promptText.contains(targetDir))
+            if autoApproveOptOut {
+                autoApproveDecision = "skipped"
+                autoApproveReason = "opt_out"
+            } else if autoApprove || allowTool {
+                let (matched, matchReason) = permissionPromptMatchesTask(promptText, targetDir: targetDir, mountDir: mountDir)
+                if matched && authorizedContext, let button = findFolderAllowButton(window, targetDir: targetDir, mountDir: mountDir) {
+                    folderApproved = axPress(button) == .success
+                    autoApproveDecision = folderApproved ? "approved" : "click_failed"
+                    autoApproveReason = matchReason
+                } else if matched && !authorizedContext {
+                    autoApproveDecision = "skipped"
+                    autoApproveReason = "prompt_context_missing"
+                } else if allowTool && authorizedContext {
+                    toolAllowed = allowToolConfirmation(window)
+                    if let name = toolAllowed {
+                        autoApproveDecision = "approved"
+                        autoApproveReason = "authorized_task_context:\(name)"
+                    } else {
+                        autoApproveDecision = "skipped"
+                        autoApproveReason = matched ? "allow_button_missing" : matchReason
+                    }
+                } else if allowTool && !authorizedContext {
+                    autoApproveDecision = "skipped"
+                    autoApproveReason = "tool_prompt_without_authorized_context"
+                } else {
+                    autoApproveDecision = "skipped"
+                    autoApproveReason = matchReason
+                }
+            }
         }
     }
     let tStop0 = CFAbsoluteTimeGetCurrent()
@@ -3804,6 +4034,9 @@ if cmd == "conv-status" {
         sidebar_scroll_before: search.scrollBefore,
         sidebar_scroll_after: scrollAfter,
         tool_allowed: toolAllowed,
+        folder_approved: folderApproved,
+        auto_approve_decision: autoApproveDecision,
+        auto_approve_reason: autoApproveReason,
         step_timings_ms: [
             "ensure_sidebar_ms": ensureSidebarMs,
             "find_conv_ms": findConvMs,

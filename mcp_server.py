@@ -126,6 +126,7 @@ TOOLS = [
                 "conv_id": {"type": "string", "description": "要追问的会话 ID"},
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
                 "text": {"type": "string", "description": "追问内容"},
+                "task_id": {"type": "string", "description": "可选：原任务 ID。若该会话已被更新任务复用则拒绝追问并返回冲突说明"},
                 "timeout": {"type": "number", "description": "后台任务自身总超时（分钟），默认 15", "default": 15},
                 "timeout_min": {
                     "type": "number",
@@ -293,6 +294,7 @@ def _run_dispatch(
     background: bool = False,
     wait_seconds: float = DEFAULT_WAIT_SECONDS,
     model: str = "",
+    task_id: str = "",
 ) -> dict:
     briefs_dir = STATE_DIR / "mcp-briefs"
     logs_dir = STATE_DIR / "mcp-logs"
@@ -310,6 +312,8 @@ def _run_dispatch(
     cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", str(brief_path), "--timeout", str(timeout)]
     if conv_id:
         cmd.extend(["--conv-id", conv_id])
+    if (task_id or "").strip():
+        cmd.extend(["--task-id", task_id.strip()])
     if (model or "").strip():
         cmd.extend(["--model", model.strip()])
 
@@ -446,6 +450,19 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
                 error_val = error_val or "轮询进程已异常退出"
         result_path = str(meta.get("result_path") or "")
         result_text = _read_text_safe(result_path)
+        bypass_ax = False
+        try:
+            import importlib.machinery
+            import importlib.util
+            real_cli = SCRIPT_DIR / "gemini-app-run"
+            loader = importlib.machinery.SourceFileLoader("gemini_app_run_status", str(real_cli))
+            spec = importlib.util.spec_from_loader("gemini_app_run_status", loader)
+            if spec and spec.loader and real_cli.is_file():
+                gar = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(gar)
+                bypass_ax = bool(gar.should_skip_ax_for_status(meta))
+        except Exception:
+            bypass_ax = False
         payload = {
             "task_id": str(meta.get("task_id") or tid),
             "status": status_val,
@@ -457,6 +474,7 @@ def _run_status(show_all: bool = False, task_id: str = "") -> dict:
             "exit_code": meta.get("exit_code"),
             "result_path": result_path,
             "result": result_text,
+            "bypass_ax": bypass_ax,
         }
         if meta.get("model_tier"):
             payload["model_tier"] = str(meta["model_tier"])
@@ -523,6 +541,7 @@ def handle_request(req: dict) -> dict | None:
                     background=bool(args.get("background", False)),
                     wait_seconds=_resolve_wait_seconds(args),
                     model=str(args.get("model") or ""),
+                    task_id=str(args.get("task_id") or ""),
                 )
             elif name == "status":
                 res = _run_status(

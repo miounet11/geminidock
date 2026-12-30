@@ -1,6 +1,6 @@
 # GeminiDock 使用说明
 
-本机 Gemini App 叫做 **gapp**。当前分叉版本是 **v1.5.1**：在上游 [hejingzhouai/geminidock v1.4.5](https://github.com/hejingzhouai/geminidock) 稳定性修复之上，保留 gapp 口令、Clavue / Grok 接入和 `geminidock restore`。日常派活按下面的最佳实践。文件夹连接、联网网关和规则放哪里，见后文。
+本机 Gemini App 叫做 **gapp**。当前分叉版本是 **v1.5.2**：在 v1.5.1 之上补齐无人值守可靠性（按目录匹配的安全自动授权、侧栏分组自动展开、status 活跃文件免 AX、followup 槽位复用冲突检测），并继续保留 gapp 口令、Clavue / Grok 接入和 `geminidock restore`。日常派活按下面的最佳实践。文件夹连接、联网网关和规则放哪里，见后文。
 
 合并升级后，在仓库目录重跑 `bash install.sh --add-path`，再执行 `geminidock restore`，然后完全退出并重开宿主。
 
