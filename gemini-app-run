@@ -184,6 +184,10 @@ EXTEND_STEP_SEC = 1800.0
 MAX_TIMEOUT_MULTIPLIER = 3.0
 # 依据: 允许单元测试调低延时步长与活跃窗口阈值，防止 0 或负数误触发
 MIN_EXTEND_TEST_SEC = 0.05
+# 依据: 对齐无人值守 status 轮询策略，任务输出/心跳 90 秒内有更新即视为仍在跑，跳过 AX 锁
+STATUS_AX_SKIP_SEC = 90.0
+# 依据: 允许单测把免 AX 窗口调到 0，保持既有 conv-status 巡检覆盖
+MIN_STATUS_AX_SKIP_SEC = 0.0
 # 依据: 单次 gemini-ax-helper 调用上限,防止 AX 卡死长期占锁;12-11 20:1x 实测 App 侧栏约 300 会话时 dump 7.8s、conv-status 25s,60s 派发大批超时 → 放到 150s
 HELPER_CALL_TIMEOUT_SEC = 150.0
 # 依据: 12-11 20:1x 实测 conv-status 单次 25s(侧栏约 300 会话),20s 上限让轮询件查不到会话、10 分钟后误记 lost → 放到 60s
@@ -1616,6 +1620,8 @@ def reap_dead_pool_leases(pool: dict) -> bool:
             if not pid_alive(bpid):
                 entry["status"] = "idle"
                 entry["busy_pid"] = 0
+                if entry.get("task_id"):
+                    entry["last_task_id"] = str(entry.get("task_id") or "")
                 entry["task_id"] = ""
                 changed = True
     return changed
@@ -1758,6 +1764,8 @@ def release_pool_lease(
                 now = time.time()
                 entry["status"] = "idle"
                 entry["busy_pid"] = 0
+                if entry.get("task_id"):
+                    entry["last_task_id"] = str(entry.get("task_id") or "")
                 entry["task_id"] = ""
                 entry["last_used_ts"] = now
                 if last_done is not None:
@@ -1811,6 +1819,7 @@ def dispatch_new_conversation_locked(
                     "status": "busy",
                     "busy_pid": my_pid,
                     "task_id": task_id,
+                    "last_task_id": task_id,
                     "turns": prev_turns + 1,
                     "last_used_ts": time.time(),
                     "last_done": False,
@@ -1946,6 +1955,262 @@ def latest_task_dir_mtime(task_dir: Path) -> float:
     return latest
 
 
+def get_status_ax_skip_sec() -> float:
+    raw = os.environ.get("GEMINI_APP_STATUS_AX_SKIP_SEC", "").strip()
+    if raw:
+        try:
+            return max(MIN_STATUS_AX_SKIP_SEC, float(raw))
+        except ValueError:
+            pass
+    return STATUS_AX_SKIP_SEC
+
+
+def auto_approve_enabled() -> bool:
+    """托管任务默认自动处理匹配的权限确认；GEMINIDOCK_AUTO_APPROVE=0 可关闭。"""
+    raw = os.environ.get("GEMINIDOCK_AUTO_APPROVE", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+_PROMPT_QUOTE_PAIRS = (("“", "”"), ('"', '"'), ("「", "」"), ("『", "』"), ("'", "'"))
+_FOLDER_PROMPT_MARKERS = (
+    "访问权限",
+    "访问",
+    "文件夹",
+    "目录",
+    "access to",
+    "permission",
+    "folder",
+    "directory",
+)
+_TOOL_PROMPT_PATTERNS = (
+    re.compile(r"要运行\s*[“「『\"].+[”」』\"]\s*吗\s*[?？]", re.I),
+    re.compile(r"(?:Do you want to run|Run)\s+[“\"].+[”\"]\s*[?？]", re.I),
+)
+
+
+def _normalize_prompt_text(text: str) -> str:
+    return (text or "").replace("\u2068", "").replace("\u2069", "").strip()
+
+
+def _task_dir_tokens(target_dir: str, mount_dir: str = "") -> list[str]:
+    tokens: list[str] = []
+    for raw in (target_dir, mount_dir):
+        path = (raw or "").strip()
+        if not path:
+            continue
+        if path not in tokens:
+            tokens.append(path)
+        base = Path(path).name
+        if base and base not in tokens:
+            tokens.append(base)
+    return tokens
+
+
+def permission_prompt_matches_task(dialog_text: str, target_dir: str, mount_dir: str = "") -> tuple[bool, str]:
+    """判断权限弹窗文本是否指向当前托管任务的目标目录名或路径。
+
+    完整路径可直接命中；目录名必须带引号，避免短名误伤无关弹窗。
+    """
+    text = _normalize_prompt_text(dialog_text)
+    if not text:
+        return False, "empty_dialog"
+    tokens = _task_dir_tokens(target_dir, mount_dir)
+    if not tokens:
+        return False, "missing_target_dir"
+    lowered = text.lower()
+    accessish = any(marker in text or marker in lowered for marker in _FOLDER_PROMPT_MARKERS)
+    matched: list[str] = []
+    for tok in tokens:
+        quoted = any(f"{left}{tok}{right}" in text for left, right in _PROMPT_QUOTE_PAIRS)
+        is_path = ("/" in tok) or ("\\" in tok)
+        if quoted or (is_path and tok in text):
+            matched.append(tok)
+    quoted_names = re.findall(r"[“\"「『]([^”\"」』]+)[”\"」』]", text)
+    token_set = {tok.lower() for tok in tokens}
+    token_bases = {Path(tok).name.lower() for tok in tokens}
+    foreign: list[str] = []
+    for quoted in quoted_names:
+        name = quoted.strip()
+        if not name:
+            continue
+        if name.lower() in token_set or Path(name).name.lower() in token_bases:
+            continue
+        if "/" in name or "\\" in name or accessish:
+            foreign.append(name)
+    if foreign and not matched:
+        return False, f"dialog_mentions_other_dir:{foreign[0]}"
+    if matched:
+        return True, f"matched:{matched[0]}"
+    if accessish:
+        return False, "folder_prompt_missing_target_dir"
+    return False, "no_directory_match"
+
+
+def is_tool_confirmation_prompt(dialog_text: str) -> bool:
+    text = _normalize_prompt_text(dialog_text)
+    return any(pattern.search(text) for pattern in _TOOL_PROMPT_PATTERNS)
+
+
+def decide_auto_approve(
+    dialog_text: str,
+    target_dir: str,
+    mount_dir: str = "",
+    *,
+    authorized_context: bool = False,
+    enabled: bool | None = None,
+) -> dict:
+    """决定是否自动点击「允许 / Allow」，并给出可写入诊断日志的原因。"""
+    enabled_flag = auto_approve_enabled() if enabled is None else bool(enabled)
+    decision = {
+        "enabled": enabled_flag,
+        "approved": False,
+        "reason": "",
+        "kind": "unknown",
+    }
+    if not enabled_flag:
+        decision["reason"] = "opt_out"
+        return decision
+    matched, match_reason = permission_prompt_matches_task(dialog_text, target_dir, mount_dir)
+    if matched:
+        decision.update({"approved": True, "reason": match_reason, "kind": "folder"})
+        return decision
+    if is_tool_confirmation_prompt(dialog_text):
+        decision["kind"] = "tool"
+        if str(match_reason).startswith("dialog_mentions_other_dir"):
+            decision["reason"] = match_reason
+            return decision
+        if authorized_context:
+            decision.update({"approved": True, "reason": "authorized_task_context"})
+            return decision
+        decision["reason"] = "tool_prompt_without_authorized_context"
+        return decision
+    decision["reason"] = match_reason or "unrelated_prompt"
+    return decision
+
+
+def latest_output_or_heartbeat_mtime(task_dir: Path | None, result_path: Path | None = None) -> float:
+    """只统计任务输出文件。忽略 brief.md 与轮询进程自己刷新的 .alive，避免误判为可跳过 AX。"""
+    latest = 0.0
+    if result_path is not None:
+        try:
+            if result_path.is_file():
+                latest = max(latest, result_path.stat().st_mtime)
+        except OSError:
+            pass
+    if task_dir is not None:
+        folder = Path(task_dir)
+        try:
+            for path in folder.rglob("*"):
+                if not path.is_file():
+                    continue
+                if path.name in {ALIVE_FILENAME, "brief.md"}:
+                    continue
+                try:
+                    latest = max(latest, path.stat().st_mtime)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    return latest
+
+
+def is_task_locally_active(
+    task_dir: Path | None,
+    result_path: Path | None = None,
+    *,
+    window_sec: float | None = None,
+    now: float | None = None,
+) -> bool:
+    window = get_status_ax_skip_sec() if window_sec is None else float(window_sec)
+    if window <= 0:
+        return False
+    ts = time.time() if now is None else float(now)
+    latest = latest_output_or_heartbeat_mtime(task_dir, result_path)
+    return latest > 0.0 and (ts - latest) <= window
+
+
+def should_skip_ax_for_status(task_state: dict, *, now: float | None = None) -> bool:
+    """status 轮询：任务仍标记 running 且输出文件刚更新时跳过 AX。"""
+    status = str(task_state.get("status") or "")
+    if status not in ("queued", "dispatching", "running"):
+        return False
+    result_raw = str(task_state.get("result_path") or "")
+    result_path = Path(result_raw) if result_raw else None
+    task_dir = result_path.parent if result_path else None
+    if result_path is not None and result_path.is_file():
+        done, _detail = check_result_done(result_path)
+        if done:
+            return False
+    return is_task_locally_active(task_dir, result_path, now=now)
+
+
+def latest_task_record_for_conv(conv_id: str) -> dict:
+    latest: dict = {}
+    latest_ts = -1.0
+    if not conv_id or not TASKS_DIR.is_dir():
+        return latest
+    for sf in TASKS_DIR.glob("*.json"):
+        try:
+            st = json.loads(sf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if str(st.get("conv_id") or "") != conv_id:
+            continue
+        ts = float(st.get("started_ts") or st.get("dispatched_at") or 0.0)
+        if ts >= latest_ts:
+            latest_ts = ts
+            latest = st
+    return latest
+
+
+def followup_slot_reuse_conflict(
+    conv_id: str,
+    expected_task_id: str,
+    pool: dict,
+) -> tuple[bool, str, dict]:
+    """若目标槽位已被更新任务复用，返回冲突说明。"""
+    cid = (conv_id or "").strip()
+    expected = (expected_task_id or "").strip()
+    entry = ((pool or {}).get("conversations") or {}).get(cid) or {}
+    if not isinstance(entry, dict):
+        entry = {}
+    pool_owner = str(entry.get("task_id") or entry.get("last_task_id") or "").strip()
+    latest = latest_task_record_for_conv(cid)
+    latest_id = str(latest.get("task_id") or "").strip()
+    info = {
+        "conv_id": cid,
+        "expected_task_id": expected,
+        "pool_task_id": pool_owner,
+        "latest_task_id": latest_id,
+    }
+    owner = pool_owner or latest_id
+    if expected:
+        if owner and owner != expected:
+            return (
+                True,
+                f"会话 {cid} 已被更新的任务 {owner} 复用，不能再按旧任务 {expected} 追问。"
+                f"请改用最新 task_id={owner} 追问，或重新 dispatch 新任务。",
+                info,
+            )
+        if latest_id and latest_id != expected:
+            return (
+                True,
+                f"会话 {cid} 已被更新的任务 {latest_id} 复用，不能再按旧任务 {expected} 追问。"
+                f"请改用最新 task_id={latest_id} 追问，或重新 dispatch 新任务。",
+                info,
+            )
+        return False, "", info
+    if pool_owner and latest_id and pool_owner != latest_id:
+        newer = latest_id
+        return (
+            True,
+            f"会话 {cid} 的槽位记录任务 {pool_owner} 与最近任务 {latest_id} 不一致，判定已被更新任务复用。"
+            f"请改用最新 task_id={newer} 追问，或重新 dispatch 新任务。",
+            info,
+        )
+    return False, "", info
+
+
 # 依据: 12-11 19:5x 实测 34 个 App 进程排队派发,轮询件单次非阻塞抢锁 40 分钟一次没抢到(FDE SWITCH2 心跳停在 19:10);改成高优排队等待一段时间再放弃
 STATUS_LOCK_WAIT_SEC = 45.0
 # 依据: 停会话关系到正式切换不能留孤儿,给更长的抢锁时间
@@ -1986,15 +2251,31 @@ def _flock_with_wait(lf, wait_sec: float) -> bool:
             time.sleep(0.2)  # 依据: 派发一次持锁几十秒,0.2 秒探一次足够抢到释放空档又不占 CPU
 
 
-def try_check_conv_status_nonblocking(conv_id: str, *, allow_tool: bool = False) -> tuple[bool, dict]:
+def try_check_conv_status_nonblocking(
+    conv_id: str,
+    *,
+    allow_tool: bool = False,
+    target_dir: str = "",
+    mount_dir: str = "",
+    task_prompt: str = "",
+) -> tuple[bool, dict]:
     """高优排队获取 dispatch.lock 后轻量查询本件会话是否仍在进行中（仅读侧边栏/正文 stop_button）。"""
     ensure_state_dirs()
     with fair_lock("conv-status", LOCK_PRIORITY_HIGH, wait_sec=get_status_lock_wait_sec()) as locked:
         if not locked:
             return False, {"ok": True, "lock_busy": True}
         argv = ["conv-status", "--conv-id", conv_id]
-        if allow_tool:
+        if allow_tool and auto_approve_enabled():
             argv.append("--allow-tool-confirmation")
+            argv.append("--auto-approve")
+            if target_dir:
+                argv += ["--target-dir", target_dir]
+            if mount_dir:
+                argv += ["--mount-dir", mount_dir]
+            if task_prompt:
+                argv += ["--task-prompt", task_prompt]
+        elif allow_tool:
+            argv.append("--auto-approve-opt-out")
         code, data = run_helper_json(argv)
     return (code == 0 and bool(data.get("ok"))), data
 
@@ -2035,8 +2316,11 @@ def get_extend_step_sec() -> float:
     return EXTEND_STEP_SEC
 
 
-def check_conv_health_locked(conv_id: str, pool: dict) -> tuple[bool, int, str, dict]:
+def check_conv_health_locked(conv_id: str, pool: dict, expected_task_id: str = "") -> tuple[bool, int, str, dict]:
     """在调用方持有 dispatch.lock 时校验目标会话是否健康可追问。"""
+    reused, reuse_msg, reuse_info = followup_slot_reuse_conflict(conv_id, expected_task_id, pool)
+    if reused:
+        return (False, EXIT_CODE_CONV_UNHEALTHY, reuse_msg, reuse_info)
     entry = (pool.get("conversations") or {}).get(conv_id)
     if isinstance(entry, dict) and entry.get("status") == "busy":
         busy_pid = int(entry.get("busy_pid") or 0)
@@ -2062,7 +2346,9 @@ def cmd_conv_health(args) -> int:
         pool = load_pool()
         if reap_dead_pool_leases(pool):
             save_pool(pool)
-        healthy, code, msg, data = check_conv_health_locked(args.conv_id, pool)
+        healthy, code, msg, data = check_conv_health_locked(
+            args.conv_id, pool, expected_task_id=(getattr(args, "task_id", None) or "").strip()
+        )
     if getattr(args, "json", False):
         print(json.dumps({"ok": healthy, "code": code, "conv_id": args.conv_id, "message": msg, "status": data}, ensure_ascii=False))
     elif not healthy:
@@ -2343,6 +2629,8 @@ def cmd_status(args) -> int:
     running = []
     recent = []
     now = time.time()
+    want_json = bool(getattr(args, "json", False))
+    want_task_id = (getattr(args, "task_id", None) or "").strip()
 
     for f in files:
         try:
@@ -2366,20 +2654,54 @@ def cmd_status(args) -> int:
 
     queued = sorted((st for st in running if not st.get("conv_id") and st.get("status") != "running"),
                     key=lambda st: (st.get("queued_at", st.get("started_ts", 0)), st.get("pid", 0)))
+    running = [st for st in running if st not in queued]
+    if want_task_id:
+        matched = None
+        for st in running + recent + queued:
+            if str(st.get("task_id") or "") == want_task_id or str(st.get("pid") or "") == want_task_id:
+                matched = st
+                break
+        if matched is None:
+            eprint(f"错误：未找到任务记录：{want_task_id}")
+            return 2
+        bypass_ax = should_skip_ax_for_status(matched, now=now)
+        payload = dict(matched)
+        payload["bypass_ax"] = bypass_ax
+        payload["ax_skip_reason"] = "local_output_or_heartbeat_recent" if bypass_ax else ""
+        if want_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[{payload.get('task_id')}] 状态={payload.get('status')} "
+                f"bypass_ax={str(bypass_ax).lower()} 目录={payload.get('dir')}"
+            )
+        return 0
+
+    if want_json:
+        payload = {
+            "running": running,
+            "queued": queued,
+            "recent": recent if args.all else recent[:5],
+            "bypass_ax": all(should_skip_ax_for_status(st, now=now) for st in running) if running else True,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0
+
     for position, st in enumerate(queued, start=1):
         since = float(st.get("queued_at", st.get("started_ts", now)))
         start_label = time.strftime("%H:%M:%S", time.localtime(since))
         print(f"排队第 {position} · 从 {start_label} 起 · [{st.get('task_id')}] {st.get('dir')}")
-    running = [st for st in running if st not in queued]
     if running:
         print(f"正在运行的任务（{len(running)} 个）：")
         for st in running:
             elapsed = fmt_duration(now - float(st.get("dispatched_at", st.get("started_ts", now))))
             res_path = Path(st.get("result_path", ""))
             done_flag, detail = check_result_done(res_path) if st.get("result_path") else (False, "")
+            bypass_ax = should_skip_ax_for_status(st, now=now)
             print(
                 f"  - [{st.get('task_id')}] PID={st.get('pid')} 状态={st.get('status')} "
                 f"已跑={elapsed} 超时={st.get('timeout_min')}分钟"
+                f"{' bypass_ax=true' if bypass_ax else ''}"
             )
             print(f"    目录: {st.get('dir')} (挂载={st.get('mount_dir') or st.get('dir')})")
             print(f"    结果: {st.get('result_path')} ({'已完成' if done_flag else detail})")
@@ -2578,7 +2900,11 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                healthy, h_code, h_err, h_data = check_conv_health_locked(target_conv_id, pool)
+                healthy, h_code, h_err, h_data = check_conv_health_locked(
+                    target_conv_id,
+                    pool,
+                    expected_task_id=(getattr(args, "task_id", None) or "").strip(),
+                )
                 if not healthy:
                     code = h_code
                     resp = {"ok": False, "code": h_code, "error": h_err, "conv_id": target_conv_id}
@@ -2622,6 +2948,7 @@ def cmd_run(args) -> int:
                                 "status": "busy",
                                 "busy_pid": my_pid,
                                 "task_id": task_id,
+                                "last_task_id": task_id,
                                 "turns": prev_turns + 1,
                                 "last_used_ts": time.time(),
                                 "last_done": False,
@@ -2811,6 +3138,7 @@ def cmd_run(args) -> int:
                                 "status": "busy",
                                 "busy_pid": my_pid,
                                 "task_id": task_id,
+                                "last_task_id": task_id,
                                 "turns": prev_turns + 1,
                                 "last_used_ts": time.time(),
                                 "last_done": False,
@@ -3157,7 +3485,27 @@ def cmd_run(args) -> int:
 
             if active_conv_id and now - last_continue_check_ts >= continue_check_sec:
                 last_continue_check_ts = now
-                chk_ok, chk_data = try_check_conv_status_nonblocking(active_conv_id, allow_tool=True)
+                skip_ax = (
+                    state.get("app_state") != "needs_attention"
+                    and should_skip_ax_for_status(state, now=now)
+                )
+                if skip_ax:
+                    state["bypass_ax"] = True
+                    state["ax_skip_reason"] = "local_output_or_heartbeat_recent"
+                    state["app_state"] = "working"
+                    state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+                    touch_alive_file(task_dir, now)
+                    save_state(state_file, state)
+                    time.sleep(min(poll_sec, max(0.2, deadline_ts - now)))
+                    continue
+                state["bypass_ax"] = False
+                chk_ok, chk_data = try_check_conv_status_nonblocking(
+                    active_conv_id,
+                    allow_tool=True,
+                    target_dir=str(project_dir),
+                    mount_dir=str(state.get("mount_dir") or actual_mount or project_dir),
+                    task_prompt=prompt,
+                )
                 if should_attempt_auto_restart():
                     with fair_lock("app-restart", LOCK_PRIORITY_LOW, wait_sec=get_status_lock_wait_sec()) as r_locked:
                         if r_locked:
@@ -3225,7 +3573,31 @@ def cmd_run(args) -> int:
                         if no_progress_continue_count > 0:
                             no_progress_continue_count = 0
                     state["continue_count"] = continue_count
-                    if chk_data.get("tool_allowed"):
+                    auto_decision = str(chk_data.get("auto_approve_decision") or "")
+                    auto_reason = str(chk_data.get("auto_approve_reason") or "")
+                    if auto_decision or chk_data.get("folder_approved") or chk_data.get("tool_allowed"):
+                        log_entry = {
+                            "at": checked_iso,
+                            "decision": auto_decision or ("approved" if (chk_data.get("folder_approved") or chk_data.get("tool_allowed")) else "skipped"),
+                            "reason": auto_reason,
+                            "folder_approved": bool(chk_data.get("folder_approved")),
+                            "tool_allowed": chk_data.get("tool_allowed") or "",
+                            "target_dir": str(project_dir),
+                        }
+                        state.setdefault("auto_approve_log", []).append(log_entry)
+                        eprint(
+                            f"[gemini-app-run] [{checked_iso}] 自动授权决策 decision={log_entry['decision']} "
+                            f"reason={log_entry['reason'] or '-'} folder={log_entry['folder_approved']} "
+                            f"tool={log_entry['tool_allowed'] or '-'} dir={project_dir}"
+                        )
+                    if chk_data.get("folder_approved"):
+                        eprint(f"[gemini-app-run] [{checked_iso}] 会话 {active_conv_id} 已按目录匹配自动允许文件夹访问 {project_dir}")
+                        needs_attention_since = None
+                        state.pop("needs_attention_since", None)
+                        state["app_state"] = "working"
+                        touch_alive_file(task_dir, now)
+                        save_state(state_file, state)
+                    elif chk_data.get("tool_allowed"):
                         eprint(f"[gemini-app-run] [{checked_iso}] 会话 {active_conv_id} 已允许工具 {chk_data['tool_allowed']}")
                         if no_progress_continue_count > 0:
                             no_progress_continue_count = 0
@@ -3506,6 +3878,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
     p.add_argument("--model", help="指定 Gemini.app 模型。全名 Neon / Carbon / Hydrogen，短名 ne / car / hy（口头口令 gappne / gappcar / gapphy）。不传则读取 GEMINI_APP_DEFAULT_MODEL 或沿用当前模型")
     p.add_argument("--conv-id", help="指定复用或检查的会话 ID（followup 追问或 conv-health / rename-conv 使用）")
+    p.add_argument("--task-id", help="配合 status / followup / conv-health 使用：指定原任务 ID，用于状态查询或检测槽位是否已被更新任务复用")
     p.add_argument("--conv-title", help="派发后把侧栏会话改成的标题（≤28 字）")
     p.add_argument("--title", help="配合 rename-conv 子命令使用的目标标题")
     p.add_argument("--app-tag", help="运行目录对应的 4 位短编号（写进任务状态与池记录）")
@@ -3570,6 +3943,19 @@ def main() -> int:
     if args.command == "conv-activity":
         if not args.conv_id:
             parser.error("conv-activity 需要 --conv-id")
+        latest = latest_task_record_for_conv(args.conv_id)
+        if latest and should_skip_ax_for_status(latest):
+            payload = {
+                "ok": True,
+                "conv_id": args.conv_id,
+                "bypass_ax": True,
+                "in_progress": True,
+                "status": latest.get("status") or "running",
+                "task_id": latest.get("task_id") or "",
+                "ax_skip_reason": "local_output_or_heartbeat_recent",
+            }
+            print(json.dumps(payload, ensure_ascii=False))
+            return 0
         ok, data = try_check_conv_status_nonblocking(args.conv_id)
         print(json.dumps(data, ensure_ascii=False))
         return 0 if ok else 1

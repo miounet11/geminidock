@@ -29,7 +29,7 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
     <img src="https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg" alt="macOS CI" />
   </a>
   <a href="./CHANGELOG.md">
-    <img src="https://img.shields.io/badge/Version-v1.5.1-1a1a17?style=flat-square" alt="Version v1.5.1" />
+    <img src="https://img.shields.io/badge/Version-v1.5.2-1a1a17?style=flat-square" alt="Version v1.5.2" />
   </a>
   <a href="./docs/setup.md">
     <img src="https://img.shields.io/badge/macOS-15%2B%20%C2%B7%20Apple%20Silicon-4e4d49?style=flat-square" alt="macOS 15+ Apple Silicon" />

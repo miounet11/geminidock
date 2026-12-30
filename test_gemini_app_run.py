@@ -333,6 +333,9 @@ if cmd == "conv-status":
             "sidebar_scroll_after": scroll_after,
             "tok": state_tok,
             "tool_allowed": tool_allowed,
+            "auto_approve": "--auto-approve" in args,
+            "auto_approve_opt_out": "--auto-approve-opt-out" in args,
+            "target_dir": arg_val("--target-dir"),
             "t": time.time(),
         }, ensure_ascii=False) + "\n")
     if state_tok in ("busy_and_done", "idle_with_file_progress", "idle_with_result_grow") and os.environ.get("FAKE_CONTINUE_RESULT_DIR"):
@@ -614,8 +617,12 @@ class TestGeminiAppRunBackground(unittest.TestCase):
             "GEMINI_APP_RUN_PLIST",
             "GEMINI_APP_RUN_ACCOUNT_CONFIG",
             "GEMINI_APP_RUN_USER_ALIAS",
+            "GEMINIDOCK_AUTO_APPROVE",
+            "GEMINI_APP_STATUS_AX_SKIP_SEC",
         ):
             env.pop(k, None)
+        # 依据: 既有巡检用例依赖 conv-status，默认关掉 90s 免 AX 窗口以免误伤。
+        env["GEMINI_APP_STATUS_AX_SKIP_SEC"] = "0"
         if extra:
             env.update(extra)
         return env

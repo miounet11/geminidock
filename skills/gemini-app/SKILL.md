@@ -43,9 +43,9 @@ description: gapp 是本机 Gemini App。gappne 用 Neon，gappcar 用 Carbon，
 2. **在同一对话里继续追问**（补改、接着修测试、要求补充说明）：
    从 `gemini-app-run status --all` 或状态文件里拿到该任务的 `conv_id`，把追问写进新文件再调：
    ```bash
-   gemini-app-run --dir /path/to/project --conv-id <conv_id> --brief /tmp/followup.md
+   gemini-app-run --dir /path/to/project --conv-id <conv_id> --task-id <原任务ID> --brief /tmp/followup.md
    ```
-   或直接调 MCP 的 `followup(conv_id, dir, text, model, background, wait_seconds)`。
+   或直接调 MCP 的 `followup(conv_id, dir, text, model, background, wait_seconds, task_id)`。若该 `conv_id` 已被更新任务复用，会返回冲突说明，应改用最新 `task_id` 或重新 `dispatch`。
 
 3. **查运行状态与按 ID 回收结果**：
    ```bash

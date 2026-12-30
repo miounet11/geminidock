@@ -11,7 +11,7 @@
 gemini-app-run --dir <项目目录> --brief <任务书.md> [--model <模型名>] [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
 
 # 在已有 Gemini App 对话中追问续做
-gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--model <模型名>] [--timeout 15]
+gemini-app-run --dir <项目目录> --conv-id <conv_id> --brief <追问.md> [--task-id <原任务ID>] [--model <模型名>] [--timeout 15]
 
 # 会话复用池与目录挂载管理
 gemini-app-run prepare-pool --dir <父目录> [--count 2]
@@ -22,7 +22,7 @@ gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>
 
 # 状态观测与排查
-gemini-app-run status [--all]
+gemini-app-run status [--all] [--task-id <任务ID>] [--json]
 gemini-app-run check
 gemini-app-run dump
 gemini-app-run dismiss-backup-prompt
@@ -73,7 +73,7 @@ bash uninstall.sh [--dry-run] [--all]
    - 返回 JSON 文本：完成时 `{ "status": "done", "task_id": "...", "result_path": "...", "conv_id": "...", "result": "..." }`；仍在运行返回 `{ "status": "running", "pid": ..., "task_id": "...", "conv_id": "...", "result_path": "...", "log_path": "..." }`
 2. **`followup`**
    - 必填：`conv_id`（已有对话 ID）、`dir`（项目绝对路径）、`text`（追问内容）
-   - 可选：`timeout` / `timeout_min`、`model`、`background`、`wait_seconds`（含义同 `dispatch`）
+   - 可选：`timeout` / `timeout_min`、`model`、`background`、`wait_seconds`（含义同 `dispatch`）、`task_id`（原任务 ID；若该会话已被更新任务复用则拒绝追问）
    - 返回结构同 `dispatch`
 3. **`status`**
    - 可选：`all`（布尔值，默认 `false`）、`task_id`（指定任务 ID 或 PID，返回该任务结构化状态与最新 `result.md` 正文）
@@ -98,6 +98,8 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_MAX_POOL_BUSY_RETRIES` | `3` | 派发遇 `pool_all_busy` 时的最大重试次数，超限即快速退出 `13` |
 | `GEMINI_APP_POOL_BUSY_RETRY_WAIT_SECS` | `10` | 派发遇 `pool_all_busy` 时每次重试前的退避等待秒数（等待期间若手动关闭 Gemini.app 会立即中止） |
 | `GEMINI_APP_RUN_ALLOW_OPEN_PANEL` | `0` | 设为 `1` 允许未连目录时回退系统文件选择框 |
+| `GEMINIDOCK_AUTO_APPROVE` | `1` | 托管任务默认按目录匹配自动点击「允许 / Allow」。设为 `0` 关闭，弹窗改由人工确认 |
+| `GEMINI_APP_STATUS_AX_SKIP_SEC` | `90` | `status` / 等待轮询时，任务输出文件在该秒数内刚更新则跳过 AX 锁 |
 | `GEMINI_APP_DC_PORT` | `18765` | 可选 `desktop-commander` HTTP 网关监听端口 |
 | `GEMINIDOCK_COLAB_CLI_BIN` | `~/.local/share/geminidock/colab-mcp/.cli-venv/bin/colab` | 覆盖 `colab_mcp_bridge.py` 调用的官方无头 `google-colab-cli` 路径 |
 | `GEMINIDOCK_COLAB_AUTH` | `oauth2` | 无头 `google-colab-cli` 鉴权方式（`oauth2` 钥匙串默认，或 `adc`） |

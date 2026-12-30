@@ -14,9 +14,10 @@ jobs:
 
       - name: Check shell script syntax and Bash 3.2 UTF-8 safety
         run: |
-          for s in install.sh setup-mcp.sh setup-colab.sh uninstall.sh scripts/setup-agent.sh scripts/doctor.sh; do
+          for s in install.sh setup-mcp.sh setup-colab.sh uninstall.sh scripts/setup-agent.sh scripts/doctor.sh scripts/restore-host.sh; do
             bash -n "$s"
           done
+          python3 -m py_compile gemini-app-run mcp_server.py run_status.py test_unattended_reliability.py
           python3 - <<'PY'
           import re
           from pathlib import Path
@@ -67,4 +68,4 @@ jobs:
       - name: Run unit test suite
         run: |
           /usr/bin/python3 -m unittest test_colab_mcp_bridge.py
-          python3 -m unittest test_gemini_app_run.py test_mcp_server.py
+          python3 -m unittest test_gemini_app_run.py test_mcp_server.py test_unattended_reliability.py
