@@ -17,7 +17,7 @@ jobs:
           for s in install.sh setup-mcp.sh setup-colab.sh uninstall.sh scripts/setup-agent.sh scripts/doctor.sh scripts/restore-host.sh; do
             bash -n "$s"
           done
-          python3 -m py_compile gemini-app-run mcp_server.py run_status.py test_unattended_reliability.py
+          python3 -m py_compile gemini-app-run mcp_server.py run_status.py test_unattended_reliability.py test_gemini_app_run.py
           python3 - <<'PY'
           import re
           from pathlib import Path

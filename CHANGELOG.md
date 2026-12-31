@@ -2,6 +2,15 @@
 
 本项目所有重要变更均记录于此。
 
+## [1.5.3] - 2026-12-31
+
+### 生产故障修复
+- **退出码 13 自动建槽**：目录已落在已连接父目录内、但没有空闲可复用会话时，默认自动建槽并重试 1 次，无人值守 `gappne` / `gappcar` 不必先手工 `prepare-pool`。`GEMINIDOCK_AUTO_SLOT=0` 可恢复仅预热池。目录确实未连接时，错误信息直接给出 `geminidock connect-folder --dir <父目录>` 与 `geminidock setup-roots`。
+- **降低 dismiss-backup 锁争用**：备份上限检查改为全局冷却（默认 20 秒，可用 `GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC` 调整）；仅在检测到横幅或冷却到期时才抢 AX 锁。`pool-read` 不再在持锁期间做 App 重启，`pool-status` 改为只读池文件，避免堵住 `followup-dispatch`。
+- **预防重启主窗口就绪**：重新拉起 Gemini.app 后按递增退避等待最多 30 秒，必要时恢复窗口可见性，确认主窗口就绪后才记 `last_restart_ok`；失败时输出窗口/锁屏诊断。
+- **退出码 17 自动授权覆盖与日志**：补齐中英文文件夹/工具确认按钮与弹窗句式；只要看到确认弹窗就写结构化诊断日志（批准或跳过及原因）。
+- 完整保留本分叉的 `gapp` / `gappne` / `gappcar` / `gapphy`、`--model ne|car|hy`、Clavue 45 秒等待上限、Grok 接入、`geminidock restore`、v1.4.5 唤醒/防休眠，以及 v1.5.2 侧栏展开与 followup 护栏。
+
 ## [1.5.2] - 2026-12-30
 
 ### 无人值守可靠性

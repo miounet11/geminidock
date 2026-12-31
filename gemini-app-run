@@ -52,6 +52,7 @@ LOCK_HOLD_LOG_FILE = STATE_DIR / "lock_hold.jsonl"
 HELPER_METRICS_FILE = STATE_DIR / "helper_metrics.jsonl"
 APP_HEALTH_STATE_FILE = STATE_DIR / "app_health.json"
 POOL_FILE = STATE_DIR / "conv_pool.json"
+DISMISS_BACKUP_STATE_FILE = STATE_DIR / "dismiss_backup.json"
 
 
 def _default_parent_roots() -> list[str]:
@@ -80,6 +81,12 @@ DONE_RECHECK_DELAY_SEC = 0.3
 BACKUP_CHECK_INTERVAL_SEC = 4.0
 # 依据: 允许单元测试调低备份提示巡检间隔,防止极小值引发忙等; 实测: 0.2s 足够快; 未验证: 无
 MIN_BACKUP_CHECK_INTERVAL_SEC = 0.2
+# 依据: 生产日志 dismiss-backup 占 12,768/15,172 次锁等待；全局冷却 20s 避免每个轮询进程每 4s 抢一次 AX 锁
+DISMISS_BACKUP_COOLDOWN_SEC = 20.0
+# 依据: 允许单测把冷却调到 0，保持既有晚弹备份卡片巡检覆盖
+MIN_DISMISS_BACKUP_COOLDOWN_SEC = 0.0
+# 依据: 无空闲复用槽时自动建槽失败后再重试 1 次，避免一次菜单抖动直接退 13
+AUTO_SLOT_MAX_ATTEMPTS = 2
 # 依据: 每 60 秒用侧边栏 desc / 正文 stop_button 轻量检查本件会话是否仍在跑,2 分钟内发现提前结束且巡检成本低; 实测: 单次 AX 轻量查询 <50ms,无截屏无全量 dump; 未验证: 15 并发满载下最优巡检间隔
 CONTINUE_CHECK_INTERVAL_SEC = 60.0
 # 依据: 允许单元测试调低续跑巡检间隔,防止极小值引发忙等; 实测: 0.2s 足够快; 未验证: 无
@@ -244,7 +251,13 @@ APP_KILL_WAIT_SEC = 5.0
 APP_LAUNCH_WAIT_SEC = 30.0
 # 依据: 重启期间等待进程退出与主窗口就绪的轮询间隔 0.5s，兼顾响应速度与低 CPU
 APP_RESTART_POLL_SEC = 0.5
-# 依据: 重启后探活(dump/conv-status)单次超时 20s，正常重启后实测 3.1s 内返回
+# 依据: 预防重启后主窗口就绪探测起步间隔 0.4s，随后按 1.6 倍递增
+APP_RESTART_BACKOFF_START_SEC = 0.4
+# 依据: 预防重启退避上限 5s，避免单次空等过长又保证 30s 窗口内多次探测
+APP_RESTART_BACKOFF_MAX_SEC = 5.0
+# 依据: 预防重启退避倍率 1.6，约 0.4/0.64/1.0/1.6/2.6/4.1/5.0 覆盖冷启动抖动
+APP_RESTART_BACKOFF_FACTOR = 1.6
+# 依据: 重启后探活(window-ready/conv-status)单次超时 20s，正常重启后实测 3.1s 内返回
 APP_POST_RESTART_PROBE_TIMEOUT_SEC = 20.0
 # 依据: brief 约定结果交回自检不合格时同会话最多自动追问 2 轮，仍不达标则降级为 partial 交回主线，避免无限循环
 MAX_QUALITY_FOLLOWUPS = 2
@@ -711,6 +724,76 @@ def has_busy_pool_convs(pool: dict) -> bool:
     return False
 
 
+def next_restart_backoff_sec(attempt: int, *, start_sec: float | None = None, max_sec: float | None = None) -> float:
+    """预防重启主窗口探测的递增退避间隔。"""
+    start = APP_RESTART_BACKOFF_START_SEC if start_sec is None else float(start_sec)
+    cap = APP_RESTART_BACKOFF_MAX_SEC if max_sec is None else float(max_sec)
+    delay = start * (APP_RESTART_BACKOFF_FACTOR ** max(0, int(attempt)))
+    return min(cap, max(0.0, delay))
+
+
+def wait_for_restart_window_ready(
+    *,
+    probe_fn,
+    restore_visibility_fn=None,
+    timeout_sec: float | None = None,
+    sleep_fn=time.sleep,
+    monotonic_fn=time.monotonic,
+    pids_fn=None,
+) -> tuple[bool, str, dict]:
+    """重启后按递增退避等待主窗口就绪；必要时恢复窗口可见性后再探测。"""
+    timeout = APP_LAUNCH_WAIT_SEC if timeout_sec is None else float(timeout_sec)
+    deadline = monotonic_fn() + max(0.0, timeout)
+    attempt = 0
+    last_diag: dict = {"attempts": 0, "restored_visibility": False}
+    get_pids = pids_fn or get_gemini_app_pids
+    while monotonic_fn() < deadline:
+        last_diag["attempts"] = attempt + 1
+        if get_pids():
+            ok, diag = probe_fn()
+            if isinstance(diag, dict):
+                last_diag.update(diag)
+            if ok:
+                last_diag["ready"] = True
+                return True, "window_ready", last_diag
+            if restore_visibility_fn is not None and not last_diag.get("restored_visibility"):
+                restore_visibility_fn()
+                last_diag["restored_visibility"] = True
+                ok2, diag2 = probe_fn()
+                if isinstance(diag2, dict):
+                    last_diag.update(diag2)
+                if ok2:
+                    last_diag["ready"] = True
+                    return True, "window_ready_after_restore", last_diag
+        delay = next_restart_backoff_sec(attempt)
+        remaining = deadline - monotonic_fn()
+        if remaining <= 0:
+            break
+        sleep_fn(min(delay, remaining))
+        attempt += 1
+    last_diag["ready"] = False
+    return False, "window_not_ready", last_diag
+
+
+def _probe_main_window_ready() -> tuple[bool, dict]:
+    code, data = run_helper_json(["window-ready"], timeout_sec=APP_POST_RESTART_PROBE_TIMEOUT_SEC)
+    if code == 0 and data.get("ok") and data.get("window_ready", True):
+        return True, data if isinstance(data, dict) else {}
+    # 旧 helper 没有 window-ready 时回退 dump
+    if code != 0 or not data.get("ok"):
+        d_code, d_data = run_helper_json(["dump"], timeout_sec=APP_POST_RESTART_PROBE_TIMEOUT_SEC)
+        if d_code == 0 and d_data.get("ok"):
+            return True, {"fallback": "dump"}
+        merged = dict(data) if isinstance(data, dict) else {}
+        merged["dump_error"] = (d_data or {}).get("error") if isinstance(d_data, dict) else ""
+        return False, merged
+    return False, data if isinstance(data, dict) else {}
+
+
+def _restore_gemini_window_visibility() -> None:
+    run_helper_json(["window-ready", "--restore-visibility"], timeout_sec=APP_POST_RESTART_PROBE_TIMEOUT_SEC)
+
+
 def restart_gemini_app_process(probe_conv_id: str = "") -> tuple[bool, str, float]:
     """执行 Gemini App 重启：osascript quit -> 等退出 -> open -g -j -a Gemini -> 等主窗口就绪。
     返回 (ok, after_timing_str, elapsed_sec)。
@@ -756,19 +839,14 @@ def restart_gemini_app_process(probe_conv_id: str = "") -> tuple[bool, str, floa
         elapsed = max(0.0, time.monotonic() - t0)
         return False, f"启动失败({exc})", elapsed
 
-    launch_deadline = time.monotonic() + APP_LAUNCH_WAIT_SEC
-    window_ready = False
+    ready, ready_reason, ready_diag = wait_for_restart_window_ready(
+        probe_fn=_probe_main_window_ready,
+        restore_visibility_fn=_restore_gemini_window_visibility,
+        timeout_sec=APP_LAUNCH_WAIT_SEC,
+    )
     probe_sec = 0.0  # 依据: 探活耗时初值置 0，随后由单调时钟差值覆写
-    probe_name = "dump"
-    while time.monotonic() < launch_deadline:
-        if get_gemini_app_pids():
-            p0 = time.monotonic()
-            d_code, d_data = run_helper_json(["dump"], timeout_sec=APP_POST_RESTART_PROBE_TIMEOUT_SEC)
-            probe_sec = max(0.0, time.monotonic() - p0)
-            if d_code == 0 and d_data.get("ok"):
-                window_ready = True
-                break
-        time.sleep(APP_RESTART_POLL_SEC)
+    probe_name = "window-ready"
+    window_ready = bool(ready)
 
     if window_ready and probe_conv_id:
         p0 = time.monotonic()
@@ -783,7 +861,24 @@ def restart_gemini_app_process(probe_conv_id: str = "") -> tuple[bool, str, floa
 
     elapsed = max(0.0, time.monotonic() - t0)
     if not window_ready:
-        return False, f"主窗口未就绪(重启耗时 {elapsed:.1f}s)", elapsed
+        diag_bits = []
+        for key in (
+            "attempts",
+            "restored_visibility",
+            "window_unavailable_reason",
+            "screen_locked",
+            "display_asleep",
+            "password_required",
+            "error",
+            "dump_error",
+        ):
+            if key in ready_diag and ready_diag.get(key) not in (None, ""):
+                diag_bits.append(f"{key}={ready_diag.get(key)}")
+        diag_note = f"；诊断: {', '.join(diag_bits)}" if diag_bits else ""
+        eprint(
+            f"[gemini-app-run] 预防/故障重启后主窗口仍未就绪（{ready_reason}，耗时 {elapsed:.1f}s）{diag_note}"
+        )
+        return False, f"主窗口未就绪(重启耗时 {elapsed:.1f}s{diag_note})", elapsed
     return True, f"重启后 {probe_name} {probe_sec:.1f}s（总重启耗时 {elapsed:.1f}s）", elapsed
 
 
@@ -849,7 +944,7 @@ def inspect_composer_draft(include_text: bool = False) -> tuple[bool, int, str]:
         cmd.append("--include-draft")
     try:
         code, data = run_helper_json(cmd, timeout_sec=10.0)
-    except Exception:
+    except (Exception, SystemExit):
         return False, 0, ""
     if code != 0 or not isinstance(data, dict):
         return False, 0, ""
@@ -1897,6 +1992,66 @@ def get_backup_check_interval_sec() -> float:
     return BACKUP_CHECK_INTERVAL_SEC
 
 
+def get_dismiss_backup_cooldown_sec() -> float:
+    raw = os.environ.get("GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC", "").strip()
+    if raw:
+        try:
+            return max(MIN_DISMISS_BACKUP_COOLDOWN_SEC, float(raw))
+        except ValueError:
+            pass
+    return DISMISS_BACKUP_COOLDOWN_SEC
+
+
+def _read_dismiss_backup_state() -> dict:
+    try:
+        if DISMISS_BACKUP_STATE_FILE.is_file():
+            data = json.loads(DISMISS_BACKUP_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def should_attempt_dismiss_backup(now_ts: float | None = None, *, banner_detected: bool = False) -> tuple[bool, str]:
+    """全局冷却：无备份横幅时最多每个冷却窗口抢一次 AX 锁；检测到横幅则立即检查。"""
+    if banner_detected:
+        return True, "banner_detected"
+    cooldown = get_dismiss_backup_cooldown_sec()
+    if cooldown <= 0:
+        return True, "cooldown_disabled"
+    now = time.time() if now_ts is None else float(now_ts)
+    last = float(_read_dismiss_backup_state().get("last_check_ts") or 0.0)
+    if last > 0.0 and (now - last) < cooldown:
+        return False, "cooldown"
+    return True, "due"
+
+
+def mark_dismiss_backup_checked(*, skipped: bool = False, now_ts: float | None = None) -> None:
+    now = time.time() if now_ts is None else float(now_ts)
+    payload = {
+        "last_check_ts": round(now, 4),
+        "last_skipped": bool(skipped),
+        "pid": os.getpid(),
+    }
+    try:
+        ensure_state_dirs()
+        tmp = DISMISS_BACKUP_STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, DISMISS_BACKUP_STATE_FILE)
+    except OSError:
+        pass
+
+
+def claim_dismiss_backup_slot(now_ts: float | None = None, *, banner_detected: bool = False) -> tuple[bool, str]:
+    """先占冷却名额再抢 AX 锁，避免多个等待进程同时穿过冷却窗口。"""
+    ok, reason = should_attempt_dismiss_backup(now_ts, banner_detected=banner_detected)
+    if not ok:
+        return False, reason
+    mark_dismiss_backup_checked(skipped=False, now_ts=now_ts)
+    return True, reason
+
+
 def get_continue_check_interval_sec() -> float:
     raw = os.environ.get("GEMINI_APP_RUN_CONTINUE_CHECK_SEC")
     if raw:
@@ -1971,21 +2126,76 @@ def auto_approve_enabled() -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
+def auto_slot_enabled() -> bool:
+    """已连接父目录下无空闲槽时默认自动建槽；GEMINIDOCK_AUTO_SLOT=0 恢复仅预热池。"""
+    raw = os.environ.get("GEMINIDOCK_AUTO_SLOT", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def unconnected_dir_error(project_dir: Path | str, connected_count: int = 0) -> str:
+    """目录不在任何已连接父目录内时，给出可直接执行的 connect-folder / setup-roots 命令。"""
+    parent_hint = " 与 ".join(DEFAULT_PARENT_ROOTS) if DEFAULT_PARENT_ROOTS else "<父目录>"
+    return (
+        f"目标目录 {project_dir} 不在任何已连接父目录内（当前已连接 {connected_count} 个）。"
+        f"请先运行 `geminidock connect-folder --dir <父目录>` 或 `geminidock setup-roots`"
+        f"（推荐父目录 {parent_hint}），确认 `geminidock resolve-mount --dir {project_dir}` 命中后再派发。"
+        f"也可用 `{SCRIPT_DIR / 'gemini-app-run'} connect-folder --dir <父目录>`。"
+    )
+
+
+def is_no_free_reusable_session(code: int, resp: dict | None) -> bool:
+    """判断派发失败是否属于「目录已连接但没有空闲可复用槽位」。"""
+    if int(code or 0) != 13 or not isinstance(resp, dict):
+        return False
+    if resp.get("pool_all_busy"):
+        return False
+    mode = str(resp.get("dispatch_mode") or "")
+    if mode == "reuse_failed":
+        return True
+    err = str(resp.get("error") or "")
+    needles = (
+        "no free reusable session",
+        "未找到已挂载",
+        "未找到可复用",
+        "空闲可复用",
+        "no idle conv",
+    )
+    return any(n in err for n in needles)
+
+
 _PROMPT_QUOTE_PAIRS = (("“", "”"), ('"', '"'), ("「", "」"), ("『", "』"), ("'", "'"))
 _FOLDER_PROMPT_MARKERS = (
     "访问权限",
     "访问",
     "文件夹",
     "目录",
+    "想要访问",
+    "允许访问",
+    "授予",
     "access to",
+    "wants to access",
+    "allow access",
+    "grant access",
     "permission",
     "folder",
     "directory",
 )
 _TOOL_PROMPT_PATTERNS = (
     re.compile(r"要运行\s*[“「『\"].+[”」』\"]\s*吗\s*[?？]", re.I),
-    re.compile(r"(?:Do you want to run|Run)\s+[“\"].+[”\"]\s*[?？]", re.I),
+    re.compile(r"(?:是否)?允许运行\s*[“「『\"].+[”」』\"]\s*吗?\s*[?？]", re.I),
+    re.compile(r"(?:Do you want to run|Run|Allow(?:\s+\w+)? to run)\s+[“\"].+[”\"]\s*[?？]", re.I),
 )
+_ALLOW_BUTTON_LABELS = {
+    "允许",
+    "允许访问",
+    "允许一次",
+    "同意",
+    "allow",
+    "allow access",
+    "allow once",
+    "approve",
+}
+_PERSISTENT_ALLOW_MARKERS = ("always", "始终", "永久", "always allow", "allow always")
 
 
 def _normalize_prompt_text(text: str) -> str:
@@ -2009,7 +2219,7 @@ def _task_dir_tokens(target_dir: str, mount_dir: str = "") -> list[str]:
 def permission_prompt_matches_task(dialog_text: str, target_dir: str, mount_dir: str = "") -> tuple[bool, str]:
     """判断权限弹窗文本是否指向当前托管任务的目标目录名或路径。
 
-    完整路径可直接命中；目录名必须带引号，避免短名误伤无关弹窗。
+    完整路径可直接命中；目录名带引号可命中。访问类弹窗里长度不少于 3 的未加引号目录名也可按词边界命中。
     """
     text = _normalize_prompt_text(dialog_text)
     if not text:
@@ -2023,7 +2233,13 @@ def permission_prompt_matches_task(dialog_text: str, target_dir: str, mount_dir:
     for tok in tokens:
         quoted = any(f"{left}{tok}{right}" in text for left, right in _PROMPT_QUOTE_PAIRS)
         is_path = ("/" in tok) or ("\\" in tok)
-        if quoted or (is_path and tok in text):
+        unquoted_name = (
+            (not is_path)
+            and accessish
+            and len(tok) >= 3
+            and re.search(rf"(?<![\w./-]){re.escape(tok)}(?![\w./-])", text) is not None
+        )
+        if quoted or (is_path and tok in text) or unquoted_name:
             matched.append(tok)
     quoted_names = re.findall(r"[“\"「『]([^”\"」』]+)[”\"」』]", text)
     token_set = {tok.lower() for tok in tokens}
@@ -2048,7 +2264,28 @@ def permission_prompt_matches_task(dialog_text: str, target_dir: str, mount_dir:
 
 def is_tool_confirmation_prompt(dialog_text: str) -> bool:
     text = _normalize_prompt_text(dialog_text)
-    return any(pattern.search(text) for pattern in _TOOL_PROMPT_PATTERNS)
+    if any(pattern.search(text) for pattern in _TOOL_PROMPT_PATTERNS):
+        return True
+    return any(pattern.search(line.strip()) for line in text.splitlines() for pattern in _TOOL_PROMPT_PATTERNS)
+
+
+def is_allow_confirmation_button_label(text: str) -> bool:
+    trimmed = (text or "").strip()
+    if not trimmed:
+        return False
+    lowered = trimmed.lower()
+    if any(marker in trimmed or marker in lowered for marker in _PERSISTENT_ALLOW_MARKERS):
+        return False
+    if trimmed in _ALLOW_BUTTON_LABELS or lowered in _ALLOW_BUTTON_LABELS:
+        return True
+    for prefix in ("允许访问", "Allow Access", "允许", "Allow"):
+        if trimmed == prefix or lowered == prefix.lower():
+            return True
+        if trimmed.startswith(prefix) or lowered.startswith(prefix.lower()):
+            rest = trimmed[len(prefix):]
+            if rest.startswith("，") or rest.startswith(","):
+                return True
+    return False
 
 
 def decide_auto_approve(
@@ -2390,16 +2627,26 @@ def continue_conv_locked(conv_id: str, mount_dir: str, prompt: str) -> tuple[int
         ])
 
 
-def try_dismiss_backup_prompt_nonblocking() -> tuple[bool, dict]:
+def try_dismiss_backup_prompt_nonblocking(*, banner_detected: bool = False) -> tuple[bool, dict]:
     """非阻塞获取 dispatch.lock 后后台检查并点击备份上限卡片的「继续」。
     若其他进程正在派发或排队中，立刻跳过本次检查，避免阻塞并发派发。
+    默认受全局冷却约束，避免每个等待进程每轮询周期都抢 AX 锁。
     """
+    due, reason = should_attempt_dismiss_backup(banner_detected=banner_detected)
+    if not due:
+        return False, {"ok": True, "backup_skipped": False, "throttled": True, "throttle_reason": reason}
     ensure_state_dirs()
     with fair_lock("dismiss-backup", LOCK_PRIORITY_HIGH, wait_sec=0.0) as locked:
         if not locked:
             return False, {"ok": True, "backup_skipped": False, "lock_busy": True}
+        due_locked, reason_locked = should_attempt_dismiss_backup(banner_detected=banner_detected)
+        if not due_locked:
+            return False, {"ok": True, "backup_skipped": False, "throttled": True, "throttle_reason": reason_locked}
+        mark_dismiss_backup_checked(skipped=False)
         code, data = run_helper_json(["dismiss-backup-prompt"])
-    return (code == 0 and bool(data.get("backup_skipped"))), data
+    skipped = code == 0 and bool(data.get("backup_skipped"))
+    mark_dismiss_backup_checked(skipped=skipped)
+    return skipped, data
 
 
 def cmd_dismiss_backup_prompt(_args) -> int:
@@ -2484,10 +2731,8 @@ def cmd_setup_roots(args) -> int:
 
 def cmd_pool_status(_args) -> int:
     ensure_state_dirs()
-    with fair_lock("pool-status", LOCK_PRIORITY_HIGH):
-        pool = load_pool()
-        if reap_dead_pool_leases(pool):
-            save_pool(pool)
+    # 只读池状态不抢高优 AX 锁，避免堵住 followup-dispatch；死租约由后续派发路径回收。
+    pool = load_pool()
     convs = pool.get("conversations", {})
     if not convs:
         print("当前会话复用池为空（首次派活会自动发现已挂载父目录的空闲历史会话，或运行 prepare-pool --dir <父目录> 预建）。")
@@ -2821,13 +3066,7 @@ def cmd_run(args) -> int:
     # 未命中任何已连接父目录且未显式允许 open-panel：在碰 UI 之前直接快速失败，保证零前台打扰
     if mount_mode == "unconnected" and not allow_open_panel:
         connected = res_mount.get("connected_folders") or []
-        err_msg = (
-            f"目标目录 {project_dir} 不在任何已连接父目录内（当前已连接 {len(connected)} 个）。"
-            f"为避免弹出系统选择框抢占前台，默认禁止走 open-panel；"
-            f"请先一次性运行 `{SCRIPT_DIR / 'gemini-app-run'} setup-roots` 或 "
-            f"`{SCRIPT_DIR / 'gemini-app-run'} connect-folder --dir <父目录>` 预连父目录"
-            f"（推荐 {' 与 '.join(DEFAULT_PARENT_ROOTS)}），或显式加 --allow-open-panel。"
-        )
+        err_msg = unconnected_dir_error(project_dir, len(connected))
         state["status"] = "failed"
         state["app_state"] = "failed"
         state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
@@ -2991,6 +3230,8 @@ def cmd_run(args) -> int:
         max_pool_busy_retries = get_max_pool_busy_retries()
         pool_busy_wait_sec = get_pool_busy_retry_wait_sec()
         gemini_was_running = bool(get_gemini_app_pids())
+        auto_slot_attempts = 0
+        auto_slot_mode = False
         while True:
             if (pool_busy_retries > 0 or redispatch_count > 0) and gemini_was_running and not get_gemini_app_pids():
                 code = 13
@@ -3014,11 +3255,7 @@ def cmd_run(args) -> int:
                 pool = load_pool()
                 if reap_dead_pool_leases(pool):
                     save_pool(pool)
-                restarted_app, _restart_info = maybe_auto_restart_gemini_app_locked(pool, trigger="dispatch")
-                if restarted_app:
-                    pool = load_pool()
-                    if reap_dead_pool_leases(pool):
-                        save_pool(pool)
+                # pool-read 只读池文件，不在此持锁做 App 重启，避免长时间占锁饿死 followup-dispatch。
                 pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
                 if force_new_conv:
                     pref_candidates = []
@@ -3113,7 +3350,7 @@ def cmd_run(args) -> int:
                         helper_args += ["--preferred-conv", cid]
                     for cid in excluded_convs:
                         helper_args += ["--exclude-conv", cid]
-                    if allow_folder_menu or force_new_conv:
+                    if allow_folder_menu or force_new_conv or auto_slot_mode:
                         helper_args.append("--allow-folder-menu")
                     if allow_open_panel:
                         helper_args.append("--allow-open-panel")
@@ -3223,6 +3460,29 @@ def cmd_run(args) -> int:
                     resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
                     break
                 continue
+            if (
+                code == 13
+                and mount_dir
+                and auto_slot_enabled()
+                and is_no_free_reusable_session(code, resp)
+                and auto_slot_attempts < AUTO_SLOT_MAX_ATTEMPTS
+                and time.time() < dispatch_deadline_ts
+            ):
+                auto_slot_attempts += 1
+                auto_slot_mode = True
+                eprint(
+                    f"[gemini-app-run] 目录 {project_dir} 已挂载到 {mount_dir}，但没有空闲可复用会话；"
+                    f"自动建槽（第 {auto_slot_attempts}/{AUTO_SLOT_MAX_ATTEMPTS} 次）。"
+                    f"若需仅使用预热池，设置 GEMINIDOCK_AUTO_SLOT=0。"
+                )
+                continue
+            if code == 13 and mount_dir and not auto_slot_enabled() and is_no_free_reusable_session(code, resp):
+                resp = dict(resp)
+                resp["error"] = (
+                    f"{resp.get('error') or '没有空闲可复用会话'}。"
+                    f"当前 GEMINIDOCK_AUTO_SLOT=0，仅使用预热池。"
+                    f"请运行 `geminidock prepare-pool --dir {mount_dir}` 预建槽位，或取消该环境变量以允许自动建槽。"
+                )
             break
 
     if code == 0 and resp.get("ok") and not (leased_conv_id or resp.get("conv_id")):
@@ -3476,12 +3736,16 @@ def cmd_run(args) -> int:
 
             if now - last_backup_check_ts >= backup_check_sec:
                 last_backup_check_ts = now
-                skipped_late, _ = try_dismiss_backup_prompt_nonblocking()
+                banner_hint = bool(state.get("backup_banner_detected"))
+                skipped_late, dismiss_info = try_dismiss_backup_prompt_nonblocking(banner_detected=banner_hint)
                 if skipped_late:
                     state["backup_skipped"] = True
                     state["backup_skipped_count"] = int(state.get("backup_skipped_count", 0)) + 1
+                    state["backup_banner_detected"] = False
                     save_state(state_file, state)
                     eprint(f"[gemini-app-run] 任务 {task_id} 等待期间检测到备份上限提示，已后台点击「继续」跳过备份。")
+                elif dismiss_info.get("throttled"):
+                    state["backup_check_throttled"] = True
 
             if active_conv_id and now - last_continue_check_ts >= continue_check_sec:
                 last_continue_check_ts = now
@@ -3575,20 +3839,39 @@ def cmd_run(args) -> int:
                     state["continue_count"] = continue_count
                     auto_decision = str(chk_data.get("auto_approve_decision") or "")
                     auto_reason = str(chk_data.get("auto_approve_reason") or "")
-                    if auto_decision or chk_data.get("folder_approved") or chk_data.get("tool_allowed"):
+                    prompt_text = str(chk_data.get("confirmation_prompt") or "")
+                    prompt_seen = bool(
+                        chk_data.get("needs_attention")
+                        or auto_decision
+                        or chk_data.get("folder_approved")
+                        or chk_data.get("tool_allowed")
+                        or prompt_text
+                    )
+                    if prompt_seen:
+                        if not auto_decision and prompt_text:
+                            py_decision = decide_auto_approve(
+                                prompt_text,
+                                str(project_dir),
+                                str(state.get("mount_dir") or actual_mount or project_dir),
+                                authorized_context=True,
+                            )
+                            auto_decision = "approved" if py_decision.get("approved") else "skipped"
+                            auto_reason = auto_reason or str(py_decision.get("reason") or "")
                         log_entry = {
                             "at": checked_iso,
                             "decision": auto_decision or ("approved" if (chk_data.get("folder_approved") or chk_data.get("tool_allowed")) else "skipped"),
-                            "reason": auto_reason,
+                            "reason": auto_reason or ("needs_attention_without_decision" if chk_data.get("needs_attention") else ""),
                             "folder_approved": bool(chk_data.get("folder_approved")),
                             "tool_allowed": chk_data.get("tool_allowed") or "",
                             "target_dir": str(project_dir),
+                            "prompt": prompt_text[:240],
                         }
                         state.setdefault("auto_approve_log", []).append(log_entry)
                         eprint(
-                            f"[gemini-app-run] [{checked_iso}] 自动授权决策 decision={log_entry['decision']} "
+                            f"[gemini-app-run] [{checked_iso}] 确认弹窗 decision={log_entry['decision']} "
                             f"reason={log_entry['reason'] or '-'} folder={log_entry['folder_approved']} "
-                            f"tool={log_entry['tool_allowed'] or '-'} dir={project_dir}"
+                            f"tool={log_entry['tool_allowed'] or '-'} dir={project_dir} "
+                            f"prompt={log_entry['prompt'] or '-'}"
                         )
                     if chk_data.get("folder_approved"):
                         eprint(f"[gemini-app-run] [{checked_iso}] 会话 {active_conv_id} 已按目录匹配自动允许文件夹访问 {project_dir}")

@@ -1,6 +1,6 @@
 # GeminiDock 使用说明
 
-本机 Gemini App 叫做 **gapp**。当前分叉版本是 **v1.5.2**：在 v1.5.1 之上补齐无人值守可靠性（按目录匹配的安全自动授权、侧栏分组自动展开、status 活跃文件免 AX、followup 槽位复用冲突检测），并继续保留 gapp 口令、Clavue / Grok 接入和 `geminidock restore`。日常派活按下面的最佳实践。文件夹连接、联网网关和规则放哪里，见后文。
+本机 Gemini App 叫做 **gapp**。当前分叉版本是 **v1.5.3**：在 v1.5.2 之上修复无人值守退出码 13（已连接目录自动建槽）、dismiss-backup 锁争用、预防重启主窗口未就绪，以及退出码 17 确认弹窗覆盖与诊断日志，并继续保留 gapp 口令、Clavue / Grok 接入和 `geminidock restore`。日常派活按下面的最佳实践。文件夹连接、联网网关和规则放哪里，见后文。
 
 合并升级后，在仓库目录重跑 `bash install.sh --add-path`，再执行 `geminidock restore`，然后完全退出并重开宿主。
 
@@ -50,7 +50,7 @@ gappne /Users/me/projects/my-app 给 src/parser.py 补齐单元测试并跑通�
 | 同一件事要补改 | 用这次的 `conv_id` 调 `followup`，不要另开 `dispatch` |
 | 退出码 `0` | 读 CLI 末行给出的 `result.md` |
 | 退出码 `10` | 给宿主应用和 `gemini-ax-helper` 打开辅助功能。升级过的应用先删再加 |
-| 退出码 `13` | 关联父目录，或重跑 `prepare-pool` |
+| 退出码 `13` | 先看目录是否已连接：未连接就跑 `geminidock connect-folder --dir <父目录>` 或 `geminidock setup-roots`。已连接但无空闲槽时，默认会自动建槽；若设置了 `GEMINIDOCK_AUTO_SLOT=0`，再跑 `prepare-pool` |
 | 退出码 `14` | 先看原对话是否已经收到任务，再决定追问 |
 | 退出码 `16` / `17` / `124` | 先读已有的 `result.md`，再用 `conv_id` 追问 |
 

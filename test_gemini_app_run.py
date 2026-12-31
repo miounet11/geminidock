@@ -574,6 +574,10 @@ sys.exit(2)
 
 
 class TestGeminiAppRunBackground(unittest.TestCase):
+    def _require_macos_helper(self):
+        if not HELPER_BIN.exists():
+            self.skipTest("未编译 gemini-ax-helper，跳过原生 helper 用例")
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="gapp-bg-test-")
         self.root = Path(self.tmp.name).resolve()
@@ -619,6 +623,8 @@ class TestGeminiAppRunBackground(unittest.TestCase):
             "GEMINI_APP_RUN_USER_ALIAS",
             "GEMINIDOCK_AUTO_APPROVE",
             "GEMINI_APP_STATUS_AX_SKIP_SEC",
+            "GEMINIDOCK_AUTO_SLOT",
+            "GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC",
         ):
             env.pop(k, None)
         # 依据: 既有巡检用例依赖 conv-status，默认关掉 90s 免 AX 窗口以免误伤。
@@ -687,7 +693,7 @@ function run(argv) {
 
     def test_native_helper_resolve_mount_with_test_plist(self):
         """原生编译后的 gemini-ax-helper resolve-mount 正确解析最深父目录、精确匹配与未连接拒绝。"""
-        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        self._require_macos_helper()
         plist_path = self.root / "fake.plist"
         with open(plist_path, "wb") as f:
             plistlib.dump({
@@ -734,7 +740,7 @@ function run(argv) {
 
     def test_native_helper_multi_account_active_user_isolation(self):
         """多账号 plist 下按 account_config 的 active_user_alias 精确读取当前账号书签，不串读其他账号目录。"""
-        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        self._require_macos_helper()
         bms = self._make_macos_bookmarks([self.parent_a, self.deeper_a, self.unconnected])
         plist_path = self.root / "multi_account.plist"
         with open(plist_path, "wb") as f:
@@ -801,7 +807,7 @@ function run(argv) {
 
     def test_native_helper_multi_account_fallback_without_account_config(self):
         """account_config 缺失、损坏或未指定时，回退扫描 plist 中所有 *_connected_folders_bookmarks 键。"""
-        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        self._require_macos_helper()
         bms = self._make_macos_bookmarks([self.parent_a])
         plist_path = self.root / "only_user3.plist"
         with open(plist_path, "wb") as f:
@@ -849,7 +855,7 @@ function run(argv) {
 
     def test_native_helper_account_config_protobuf_wire_types(self):
         """account_config 解析器兼容 varint/fixed64/fixed32 未知字段以及重复 field 4（last-one-wins）。"""
-        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        self._require_macos_helper()
         bms = self._make_macos_bookmarks([self.parent_a, self.deeper_a])
         plist_path = self.root / "wire_types.plist"
         with open(plist_path, "wb") as f:
@@ -1003,6 +1009,7 @@ function run(argv) {
                 "FAKE_DISMISS_HIT_ON_CALL": "2",
                 "FAKE_DISMISS_UNBLOCK_DIR": str(self.child_a),
                 "GEMINI_APP_RUN_BACKUP_CHECK_SEC": "0.3",
+                "GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC": "0",
             },
         )
         p = subprocess.run(
@@ -1222,14 +1229,15 @@ function run(argv) {
     def test_allow_folder_menu_creates_registers_and_releases_pool_slot(self):
         """带上 --allow-folder-menu 或环境变量现开新对话后，应登记进 conv_pool.json 并在完成后释放为 idle，后续派活直接复用；并发现开由 dispatch.lock 串行化。"""
         pool_file = self.state_dir / "conv_pool.json"
-        env_base = self._base_env(connected=[self.parent_a], extra={"FAKE_SIMULATE_NEW_MENU": "1", "GEMINI_APP_RUN_RESERVE_SEC": "0"})
+        env_base = self._base_env(connected=[self.parent_a], extra={"FAKE_SIMULATE_NEW_MENU": "1", "GEMINI_APP_RUN_RESERVE_SEC": "0", "GEMINIDOCK_AUTO_SLOT": "0"})
 
-        # 1) 空池不带授权 -> 失败退 13
+        # 1) 空池且关闭自动建槽 -> 失败退 13
         p_denied = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.5"],
             env=env_base, capture_output=True, text=True,
         )
         self.assertEqual(p_denied.returncode, 13, (p_denied.stdout, p_denied.stderr))
+        self.assertIn("GEMINIDOCK_AUTO_SLOT=0", p_denied.stderr)
 
         # 2) 带 --allow-folder-menu -> 现开 c_new001，登记入池，完成后释放为 idle，turns=1
         p1 = subprocess.run(
@@ -1297,7 +1305,7 @@ function run(argv) {
 
     def test_desktop_restore_plan_and_state_recording(self):
         """原生 gemini-ax-helper plan-desktop-restore 覆盖 4 种 Gemini 窗口原态与原非 Gemini 焦点恢复，且 CLI 任务状态文件完整记录。"""
-        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        self._require_macos_helper()
         cases = [
             ("minimized", True, True, ["minimize_gemini", "reactivate_prev_app", "restore_prev_focus"]),
             ("hidden", True, False, ["hide_gemini", "reactivate_prev_app"]),
@@ -2660,9 +2668,10 @@ function run(argv) {
         self.assertEqual(p_fail.returncode, 14, (p_fail.stdout, p_fail.stderr))
         self.assertFalse(json.loads(p_fail.stdout.strip())["renamed"])
 
-        p_bad = subprocess.run([str(HELPER_BIN), "rename-conv"], capture_output=True, text=True)
-        self.assertIn(p_bad.returncode, (2, 10), (p_bad.stdout, p_bad.stderr))
-        self.assertFalse(json.loads(p_bad.stdout.strip())["ok"])
+        if HELPER_BIN.exists():
+            p_bad = subprocess.run([str(HELPER_BIN), "rename-conv"], capture_output=True, text=True)
+            self.assertIn(p_bad.returncode, (2, 10), (p_bad.stdout, p_bad.stderr))
+            self.assertFalse(json.loads(p_bad.stdout.strip())["ok"])
 
     def test_fair_lock_priority_and_fcfs_order(self):
         """两级优先级 + FCFS 排队锁：高优(0级 conv-status/stop-conv) 优先于低优(1级 dispatch)，同级先来先服务，且记录 lock_hold.jsonl。"""
@@ -3158,7 +3167,7 @@ function run(argv) {
 
     def test_native_helper_folder_menu_error_distinguishes_menu_empty_from_unconnected(self):
         """原生 helper 明确区分「已授权但菜单为空(未就绪)」「已授权但菜单不匹配」与「目录未授权」。"""
-        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        self._require_macos_helper()
         r_empty = subprocess.run(
             [str(HELPER_BIN), "self-test-folder-menu-error", "--dir", str(self.child_a), "--authorized", str(self.parent_a), "--menu", ""],
             capture_output=True, text=True,
@@ -3270,6 +3279,12 @@ function run(argv) {
             "APP_LAUNCH_WAIT_SEC",
             "APP_RESTART_POLL_SEC",
             "APP_POST_RESTART_PROBE_TIMEOUT_SEC",
+            "APP_RESTART_BACKOFF_START_SEC",
+            "APP_RESTART_BACKOFF_MAX_SEC",
+            "APP_RESTART_BACKOFF_FACTOR",
+            "DISMISS_BACKUP_COOLDOWN_SEC",
+            "MIN_DISMISS_BACKUP_COOLDOWN_SEC",
+            "AUTO_SLOT_MAX_ATTEMPTS",
             "MAX_TOTAL_CONTINUE_COUNT",
         )
         for name in new_consts:
@@ -3285,13 +3300,13 @@ function run(argv) {
     def test_ax_helper_allow_button_shortcut_suffix(self):
         """ax_helper 允许按钮支持「允许/Allow」带快捷键后缀，且拒绝无关后缀。"""
         helper_bin = CLI_BIN.parent / "gemini-ax-helper"
-        self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
+        self._require_macos_helper()
         for desc in ("允许，键盘快捷键为 Command Return", "Allow, keyboard shortcut Command Return"):
             p = subprocess.run([str(helper_bin), "self-test-allow-button", "--desc", desc],
                                capture_output=True, text=True, timeout=5)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(json.loads(p.stdout).get("tool_allowed"), "matched", desc)
-        for bad in ("Allow always", "不允许", "拒绝"):
+        for bad in ("Allow always", "Always Allow", "始终允许", "不允许", "拒绝"):
             p = subprocess.run([str(helper_bin), "self-test-allow-button", "--desc", bad],
                                capture_output=True, text=True, timeout=5)
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -3300,7 +3315,7 @@ function run(argv) {
     def test_ax_helper_allow_button_tab_stop_id(self):
         """ax_helper 允许按钮支持 id 为 tab_stop_允许 / tab_stop_Allow。"""
         helper_bin = CLI_BIN.parent / "gemini-ax-helper"
-        self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
+        self._require_macos_helper()
         for btn_id in ("tab_stop_允许", "tab_stop_Allow"):
             p = subprocess.run([str(helper_bin), "self-test-allow-button", "--id", btn_id],
                                capture_output=True, text=True, timeout=5)
@@ -3310,7 +3325,7 @@ function run(argv) {
     def test_ax_helper_rename_context_menu_real_fixture(self):
         """基于真机 AXCell/AXMenu 夹具：同格内同 conv_id 菜单（即使 frame=0）可命中，且拒绝误命中其他会话的隐藏菜单。"""
         helper_bin = CLI_BIN.parent / "gemini-ax-helper"
-        self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
+        self._require_macos_helper()
         target_cid = "sidebar.conversation.c_54c384f52324b79c"
         # 真机实测结构：AXCell 内与按钮同级的 AXMenu（id=conv_id，关闭态 frame_w=0，含「重命名」项）
         p_match = subprocess.run(
@@ -3363,7 +3378,7 @@ function run(argv) {
     def test_ax_helper_rename_confirm_button_real_fixture(self):
         """基于真机 AXSheet 夹具：命中 id=tab_stop_确认 / desc=确认，拒绝取消按钮及禁用态。"""
         helper_bin = CLI_BIN.parent / "gemini-ax-helper"
-        self.assertTrue(helper_bin.is_file(), f"缺少编译后的 {helper_bin}")
+        self._require_macos_helper()
         p_ok = subprocess.run(
             [
                 str(helper_bin), "self-test-rename-fixture",
@@ -3776,6 +3791,7 @@ function run(argv) {
             extra={
                 "FAKE_CONV_STATUS_BY_ID": json.dumps({bad_cid: "idle"}),
                 "FAKE_DISPATCH_INVALID_CONVS": json.dumps([bad_cid]),
+                "GEMINIDOCK_AUTO_SLOT": "0",
             },
         )
         p = subprocess.run(
@@ -3935,6 +3951,8 @@ function run(argv) {
 
     def test_install_sh_inplace_dry_run_skips_self_copy(self):
         """在安装目录原地运行 install.sh 时应识别同目录并跳过覆盖/删除子目录。"""
+        if sys.platform != "darwin":
+            self.skipTest("install.sh 仅支持 macOS")
         install_sh = WORK_DIR / "install.sh"
         p = subprocess.run(
             ["bash", str(install_sh), "--prefix", str(WORK_DIR), "--dry-run"],
@@ -3946,7 +3964,7 @@ function run(argv) {
 
     def test_native_helper_wake_transition_race_and_fail_safe(self):
         """原生 helper 唤醒状态机：入口严格 fail-safe、解盾过渡期瞬态 nil 防抖不误早退、明确真锁屏零延迟中止、持续 nil 超时 fail-safe 中止且保留权威诊断。"""
-        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        self._require_macos_helper()
 
         def run_wake(frames, extra_args=None):
             cmd = [str(HELPER_BIN), "self-test-wake-transition", "--frames-json", json.dumps(frames)]
@@ -4146,7 +4164,7 @@ function run(argv) {
 
     def test_native_helper_wake_display_asleep_stopsaver_retry_and_malformed_input(self):
         """原生 helper 唤醒状态机回归：displayAsleep+has_window 不误返 wake_ok、黑屏→亮屏节流重试 stopSaver、中止释放保活、畸形帧有限步收束不死循环。"""
-        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        self._require_macos_helper()
 
         def run_wake(frames, extra_args=None, timeout=5.0):
             cmd = [str(HELPER_BIN), "self-test-wake-transition", "--frames-json", json.dumps(frames)]

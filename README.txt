@@ -90,7 +90,7 @@ gemini-app-run 使用说明（纯后台派发版）
 3. 目标目录未连接或尚无复用槽位时的处理：
    - 目录不在 Gemini 已连接父目录内：碰 UI 前直接退 13，提示在 Gemini「设置 -> 已连接的文件夹」添加父目录；
    - 父目录已连但池内槽位全忙：在超时范围内等待空闲槽位释放后自动续派（全程 0 弹窗）；
-   - 父目录已连但历史上从未建过挂载会话：默认退 13（绝不静默弹窗），提示一次性运行 `prepare-pool --dir <父目录> [--count N]` 预建槽位（或显式加 `--allow-folder-menu`）。
+   - 父目录已连但历史上从未建过挂载会话：默认自动建槽并重试 1 次；`GEMINIDOCK_AUTO_SLOT=0` 时退 13，提示运行 `prepare-pool --dir <父目录> [--count N]` 或显式加 `--allow-folder-menu`。
 4. 为何不直接写 plist 书签：
    `<user_alias>_connected_folders_bookmarks`（如 `user1_connected_folders_bookmarks`、`user3_connected_folders_bookmarks`）存的是带 `com.apple.app-sandbox.read-write` HMAC 签名的 Security-Scoped Bookmark，外部进程生成的书签无法通过 Gemini 进程签名校验；且 `ConnectedFolderServiceImpl` 运行时缓存在内存，外写 plist 既不热加载又会在下次保存时被覆盖。
 
