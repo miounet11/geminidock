@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux 可跑的 v1.5.2 无人值守可靠性单测：不依赖 Swift / macOS GUI。"""
+"""Linux 可跑的 v1.5.3 无人值守可靠性单测：不依赖 Swift / macOS GUI。"""
 
 from __future__ import annotations
 
@@ -72,6 +72,45 @@ if cmd == "continue-conv":
         "conv_id": arg_val("--conv-id"),
         "mount_dir": arg_val("--mount-dir"),
     }, ensure_ascii=False))
+    sys.exit(0)
+
+if cmd == "dispatch":
+    target = os.path.realpath(arg_val("--dir"))
+    mount = arg_val("--mount-dir") or target
+    allow_folder_menu = "--allow-folder-menu" in args
+    preferred = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--preferred-conv"]
+    if os.environ.get("FAKE_SIMULATE_NEW_MENU") == "1" and not preferred:
+        if not allow_folder_menu:
+            print(json.dumps({
+                "ok": False, "code": 13,
+                "error": f"no free reusable session mounted on {mount}",
+                "dispatch_mode": "reuse_failed",
+                "pool_all_busy": False,
+                "mount_dir": mount,
+            }, ensure_ascii=False))
+            sys.exit(13)
+        conv_id = "sidebar.conversation.c_auto001"
+        task_root = Path(target) / ".gemini-task"
+        if task_root.is_dir():
+            for sub in sorted(task_root.iterdir()):
+                if sub.is_dir() and (sub / "brief.md").is_file() and not (sub / "result.md").exists():
+                    (sub / "result.md").write_text("auto_slot\nDONE\n", encoding="utf-8")
+        print(json.dumps({
+            "ok": True, "code": 0, "folder_mode": "parent",
+            "mount_dir": mount, "target_dir": target,
+            "conv_id": conv_id, "dispatch_mode": "new_menu",
+            "foreground_sec": 0.0, "backup_skipped": False,
+        }, ensure_ascii=False))
+        sys.exit(0)
+    print(json.dumps({"ok": False, "code": 2, "error": "dispatch needs FAKE_SIMULATE_NEW_MENU"}))
+    sys.exit(2)
+
+if cmd == "dismiss-backup-prompt":
+    print(json.dumps({"ok": True, "code": 0, "backup_skipped": False}, ensure_ascii=False))
+    sys.exit(0)
+
+if cmd == "window-ready":
+    print(json.dumps({"ok": True, "code": 0, "window_ready": True}, ensure_ascii=False))
     sys.exit(0)
 
 print(json.dumps({"ok": False, "code": 2, "error": f"unknown {cmd}"}))
@@ -289,6 +328,210 @@ class TestUnattendedReliability(unittest.TestCase):
         if self.log_file.exists():
             helper_cmds = [json.loads(line)["cmd"] for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertNotIn("conv-status", helper_cmds)
+
+    def test_auto_slot_fallback_creates_session_when_pool_empty(self):
+        env = dict(os.environ)
+        env["GEMINI_APP_RUN_STATE_DIR"] = str(self.state_dir)
+        env["GEMINI_APP_RUN_HELPER_BIN"] = str(self.fake_helper)
+        env["FAKE_HELPER_LOG"] = str(self.log_file)
+        env["FAKE_SIMULATE_NEW_MENU"] = "1"
+        env["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.project)])
+        env.pop("GEMINIDOCK_AUTO_SLOT", None)
+        proc = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.project), "--brief", str(self.brief), "--timeout", "0.3", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("自动建槽", proc.stderr)
+        logs = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        dispatches = [r for r in logs if r["cmd"] == "dispatch"]
+        self.assertGreaterEqual(len(dispatches), 2, dispatches)
+        self.assertNotIn("--allow-folder-menu", dispatches[0]["args"])
+        self.assertIn("--allow-folder-menu", dispatches[-1]["args"])
+
+    def test_auto_slot_opt_out_keeps_exit_13(self):
+        env = dict(os.environ)
+        env["GEMINI_APP_RUN_STATE_DIR"] = str(self.state_dir)
+        env["GEMINI_APP_RUN_HELPER_BIN"] = str(self.fake_helper)
+        env["FAKE_HELPER_LOG"] = str(self.log_file)
+        env["FAKE_SIMULATE_NEW_MENU"] = "1"
+        env["GEMINIDOCK_AUTO_SLOT"] = "0"
+        proc = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.project), "--brief", str(self.brief), "--timeout", "0.3", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 13, (proc.stdout, proc.stderr))
+        self.assertIn("GEMINIDOCK_AUTO_SLOT=0", proc.stderr)
+        self.assertIn("prepare-pool", proc.stderr)
+        logs = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        dispatches = [r for r in logs if r["cmd"] == "dispatch"]
+        self.assertEqual(len(dispatches), 1, dispatches)
+        self.assertNotIn("--allow-folder-menu", dispatches[0]["args"])
+
+    def test_unconnected_dir_error_names_connect_folder_and_setup_roots(self):
+        msg = self.mod.unconnected_dir_error(self.project, 0)
+        self.assertIn("geminidock connect-folder --dir", msg)
+        self.assertIn("geminidock setup-roots", msg)
+        self.assertIn(str(self.project), msg)
+        self.assertTrue(self.mod.is_no_free_reusable_session(13, {
+            "dispatch_mode": "reuse_failed",
+            "error": f"no free reusable session mounted on {self.project}",
+        }))
+        self.assertFalse(self.mod.is_no_free_reusable_session(13, {"pool_all_busy": True, "error": "busy"}))
+
+    def test_dismiss_backup_lock_throttling(self):
+        old = os.environ.get("GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC")
+        os.environ["GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC"] = "20"
+        try:
+            self.mod.DISMISS_BACKUP_STATE_FILE = self.state_dir / "dismiss_backup.json"
+            due, reason = self.mod.should_attempt_dismiss_backup(now_ts=1000.0)
+            self.assertTrue(due, reason)
+            self.mod.mark_dismiss_backup_checked(skipped=False, now_ts=1000.0)
+            due2, reason2 = self.mod.should_attempt_dismiss_backup(now_ts=1005.0)
+            self.assertFalse(due2)
+            self.assertEqual(reason2, "cooldown")
+            due_banner, reason_banner = self.mod.should_attempt_dismiss_backup(now_ts=1005.0, banner_detected=True)
+            self.assertTrue(due_banner, reason_banner)
+            due3, _ = self.mod.should_attempt_dismiss_backup(now_ts=1021.0)
+            self.assertTrue(due3)
+        finally:
+            if old is None:
+                os.environ.pop("GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC", None)
+            else:
+                os.environ["GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC"] = old
+
+        helper_calls = {"n": 0}
+
+        def fake_helper(args, timeout_sec=None):
+            helper_calls["n"] += 1
+            return 0, {"ok": True, "backup_skipped": False}
+
+        self.mod.run_helper_json = fake_helper
+        os.environ["GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC"] = "30"
+        try:
+            self.mod.mark_dismiss_backup_checked(skipped=False, now_ts=time.time())
+            skipped, info = self.mod.try_dismiss_backup_prompt_nonblocking()
+            self.assertFalse(skipped)
+            self.assertTrue(info.get("throttled"), info)
+            self.assertEqual(helper_calls["n"], 0)
+        finally:
+            if old is None:
+                os.environ.pop("GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC", None)
+            else:
+                os.environ["GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC"] = old
+
+    def test_pool_read_source_skips_restart_and_pool_status_avoids_high_lock(self):
+        src = CLI_BIN.read_text(encoding="utf-8")
+        pool_read_idx = src.index('fair_lock("pool-read"')
+        dispatch_idx = src.index('fair_lock("dispatch"', pool_read_idx)
+        pool_read_block = src[pool_read_idx:dispatch_idx]
+        self.assertNotIn("maybe_auto_restart_gemini_app_locked", pool_read_block)
+        status_idx = src.index("def cmd_pool_status")
+        status_block = src[status_idx:src.index("def cmd_pool_free")]
+        self.assertNotIn("LOCK_PRIORITY_HIGH", status_block)
+        self.assertNotIn("fair_lock(", status_block)
+
+    def test_preventive_restart_readiness_retry_logic(self):
+        probes = {"n": 0}
+        restores = {"n": 0}
+        sleeps = []
+
+        def probe():
+            probes["n"] += 1
+            if probes["n"] < 3:
+                return False, {"error": "主窗口未就绪", "window_unavailable_reason": "no_window"}
+            return True, {"window_ready": True}
+
+        def restore():
+            restores["n"] += 1
+
+        ok, reason, diag = self.mod.wait_for_restart_window_ready(
+            probe_fn=probe,
+            restore_visibility_fn=restore,
+            timeout_sec=8.0,
+            sleep_fn=lambda sec: sleeps.append(sec),
+            monotonic_fn=lambda: 0.0 if not sleeps else min(8.0, sum(sleeps)),
+            pids_fn=lambda: [(123, 10.0)],
+        )
+        self.assertTrue(ok, (reason, diag))
+        self.assertGreaterEqual(probes["n"], 3)
+        self.assertGreaterEqual(restores["n"], 1)
+        self.assertTrue(sleeps)
+        self.assertGreater(self.mod.next_restart_backoff_sec(3), self.mod.next_restart_backoff_sec(0))
+
+        fail_probes = {"n": 0}
+
+        def always_fail():
+            fail_probes["n"] += 1
+            return False, {"error": "主窗口未就绪", "window_unavailable_reason": "no_window"}
+
+        clock = {"t": 0.0}
+
+        def mono():
+            return clock["t"]
+
+        def sleeper(sec):
+            clock["t"] += sec
+
+        ok2, reason2, diag2 = self.mod.wait_for_restart_window_ready(
+            probe_fn=always_fail,
+            restore_visibility_fn=lambda: None,
+            timeout_sec=1.2,
+            sleep_fn=sleeper,
+            monotonic_fn=mono,
+            pids_fn=lambda: [(123, 10.0)],
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(reason2, "window_not_ready")
+        self.assertGreaterEqual(diag2.get("attempts", 0), 1)
+        self.assertIn("window_unavailable_reason", diag2)
+
+    def test_exit17_confirmation_prompt_matching_and_button_labels(self):
+        ok, reason = self.mod.permission_prompt_matches_task(
+            "Gemini wants to access sandbox1 folder",
+            str(self.project),
+        )
+        self.assertTrue(ok, reason)
+
+        zh_ok, zh_reason = self.mod.permission_prompt_matches_task(
+            "Gemini 想要访问 sandbox1 的文件夹访问权限",
+            str(self.project),
+        )
+        self.assertTrue(zh_ok, zh_reason)
+
+        self.assertTrue(self.mod.is_allow_confirmation_button_label("Allow Access"))
+        self.assertTrue(self.mod.is_allow_confirmation_button_label("允许一次"))
+        self.assertTrue(self.mod.is_allow_confirmation_button_label("允许，键盘快捷键为 Return"))
+        self.assertFalse(self.mod.is_allow_confirmation_button_label("Allow always"))
+        self.assertFalse(self.mod.is_allow_confirmation_button_label("始终允许"))
+        self.assertFalse(self.mod.is_allow_confirmation_button_label("Always Allow"))
+        self.assertFalse(self.mod.is_allow_confirmation_button_label("拒绝"))
+
+        self.assertTrue(self.mod.is_tool_confirmation_prompt("是否允许运行 “Start Process” 吗？"))
+        self.assertTrue(self.mod.is_tool_confirmation_prompt('Allow Gemini to run "Start Process"?'))
+
+        approved = self.mod.decide_auto_approve(
+            "Gemini wants to access sandbox1 folder",
+            str(self.project),
+            enabled=True,
+        )
+        self.assertTrue(approved["approved"], approved)
+
+        skipped = self.mod.decide_auto_approve(
+            "是否删除此对话？",
+            str(self.project),
+            authorized_context=True,
+            enabled=True,
+        )
+        self.assertFalse(skipped["approved"])
+        self.assertTrue(skipped["reason"])
+
+        log_line = (
+            f"确认弹窗 decision={'approved' if approved['approved'] else 'skipped'} "
+            f"reason={approved['reason']} dir={self.project}"
+        )
+        self.assertIn("decision=approved", log_line)
+        self.assertIn("reason=", log_line)
 
 
 if __name__ == "__main__":

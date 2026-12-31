@@ -105,6 +105,10 @@ struct JSONResult: Codable {
     var folder_approved: Bool?
     var auto_approve_decision: String?
     var auto_approve_reason: String?
+    var confirmation_prompt: String?
+    var window_ready: Bool?
+    var window_hidden: Bool?
+    var window_minimized: Bool?
     var sidebar_group_expanded: Bool?
     var renamed: Bool?
     var conv_title: String?
@@ -1887,7 +1891,7 @@ func selectReusableMountedConversation(
         skippedBusyCount: skippedBusy,
         preferredBusyCount: preferredBusy,
         invalidRegisteredConvIds: invalidRegistered,
-        error: "未找到已挂载 \(mountCanonical) 的空闲可复用会话（忙碌 \(skippedBusy) 个\(invalidHint)）。为避免弹出 ConnectedFolderNSMenu 导致浮窗与抢焦点，默认派发禁止弹窗建槽；请先一次性执行 `gemini-app-run prepare-pool --dir \(mountCanonical)` 预建会话槽位，或显式加 `--allow-folder-menu`。"
+        error: "no free reusable session mounted on \(mountCanonical)（未找到已挂载 \(mountCanonical) 的空闲可复用会话，忙碌 \(skippedBusy) 个\(invalidHint)）。目录已在已连接父目录内时，派发默认可自动建槽；若设置 GEMINIDOCK_AUTO_SLOT=0 则仅使用预热池，请先执行 `geminidock prepare-pool --dir \(mountCanonical)`。"
     )
 }
 
@@ -2357,7 +2361,7 @@ func formatFolderMenuMissingOutcome(
         mountDir: "",
         foregroundSec: 0,
         prevAppName: prevAppName,
-        error: "目标目录 \(targetCanonical) 不在任何已连接父目录内（当前已授权：\(authList.isEmpty ? "无" : authList)；菜单项：\(menuList.isEmpty ? "空" : menuList)）。请先在 Gemini「设置 -> 任务 -> 关联的文件夹」添加父目录后重试。"
+        error: "目标目录 \(targetCanonical) 不在任何已连接父目录内（当前已授权：\(authList.isEmpty ? "无" : authList)；菜单项：\(menuList.isEmpty ? "空" : menuList)）。请运行 `geminidock connect-folder --dir <父目录>` 或 `geminidock setup-roots` 后重试。"
     )
 }
 
@@ -2647,7 +2651,7 @@ guard let cmd = args.first else {
     emitAndExit(JSONResult(
         ok: false,
         code: 2,
-        error: "用法: gemini-ax-helper <check|dump|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
+        error: "用法: gemini-ax-helper <check|dump|window-ready|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
     ))
 }
 
@@ -3176,6 +3180,57 @@ if cmd == "composer-ready" {
     ))
 }
 
+if cmd == "window-ready" {
+    let restoreVisibility = args.contains("--restore-visibility")
+    guard let app = getGeminiApp() ?? ensureGeminiRunning() else {
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: "Gemini.app 未运行且无法后台启动",
+            gemini_running: false,
+            window_ready: false
+        ))
+    }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    if restoreVisibility {
+        if app.isHidden {
+            _ = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+        }
+        if let existing = getMainWindow(axApp), axBool(existing, kAXMinimizedAttribute) == true {
+            _ = AXUIElementSetAttributeValue(existing, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+    }
+    switch ensureMainWindowDetailed(axApp, app: app) {
+    case .window(let mw):
+        emitAndExit(JSONResult(
+            ok: true,
+            code: 0,
+            message: "Gemini 主窗口已就绪",
+            gemini_running: true,
+            window_title: axString(mw, kAXTitleAttribute),
+            window_ready: true,
+            window_hidden: app.isHidden,
+            window_minimized: axBool(mw, kAXMinimizedAttribute) ?? false
+        ))
+    case .failed(let failure):
+        emitAndExit(JSONResult(
+            ok: false,
+            code: 11,
+            error: mainWindowUnavailableError("主窗口未就绪", context: failure),
+            gemini_running: true,
+            screen_locked: failure.snapshot.screenLocked,
+            display_asleep: failure.snapshot.displayAsleep,
+            password_required: failure.snapshot.isPasswordRequiredFailSafe,
+            keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
+            grace_remaining_sec: failure.snapshot.graceRemainingSec,
+            screen_saver_running: failure.snapshot.screenSaverRunning,
+            window_unavailable_reason: failure.reason.rawValue,
+            window_ready: false,
+            window_hidden: app.isHidden
+        ))
+    }
+}
+
 if cmd == "dump" {
     guard let app = ensureGeminiRunning() else {
         fputs("未找到或无法启动 /Applications/Gemini.app\n", stderr)
@@ -3238,7 +3293,7 @@ if cmd == "connect-folder" {
     emitAndExit(JSONResult(
         ok: false,
         code: 13,
-        error: "目录 \(absDir) 尚未加入 Gemini「已连接的文件夹」。为防止切前台与窗口浮起，已禁用自动弹 NSOpenPanel；请手动在 Gemini「设置 -> 已连接的文件夹」添加 \(absDir) 一次，随后执行 `gemini-app-run prepare-pool --dir \(absDir)` 即可全程纯后台零弹窗派活。",
+        error: "directory not under any connected parent：目录 \(absDir) 尚未加入 Gemini「已连接的文件夹」。请运行 `geminidock connect-folder --dir \(absDir)` 或 `geminidock setup-roots`，不要依赖自动弹 NSOpenPanel。",
         folder_mode: "unconnected",
         target_dir: absDir,
         foreground_sec: 0.0,
@@ -3267,7 +3322,7 @@ if cmd == "prepare-pool-slot" {
         emitAndExit(JSONResult(
             ok: false,
             code: 13,
-            error: "目录 \(absDir) 未在 Gemini 已连接目录中，请先在 Gemini 设置里添加后再建槽。",
+            error: "directory not under any connected parent：目录 \(absDir) 未在 Gemini 已连接目录中。请运行 `geminidock connect-folder --dir \(absDir)` 或 `geminidock setup-roots` 后再建槽。",
             folder_mode: "unconnected",
             target_dir: absDir
         ))
@@ -3469,7 +3524,7 @@ if cmd == "dispatch" {
         emitAndExit(JSONResult(
             ok: false,
             code: 13,
-            error: "目标目录 \(absDir) 不在任何已连接父目录内。请先在 Gemini「设置 -> 已连接的文件夹」添加父目录，再执行 `gemini-app-run prepare-pool --dir <父目录>`。",
+            error: "directory not under any connected parent：目标目录 \(absDir) 不在任何已连接父目录内。请运行 `geminidock connect-folder --dir <父目录>` 或 `geminidock setup-roots`，再用 `geminidock resolve-mount --dir \(absDir)` 确认命中。",
             folder_mode: "unconnected",
             target_dir: absDir,
             foreground_sec: 0.0
@@ -3696,7 +3751,8 @@ if cmd == "dispatch" {
 func toolConfirmationName(_ text: String) -> String? {
     let patterns = [
         #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
-        #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
+        #"^(?:是否)?允许运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗?\s*[?？]$"#,
+        #"^(?:Do you want to run|Run|Allow(?:\s+\w+)? to run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
     ]
     let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
     for pattern in patterns {
@@ -3710,9 +3766,18 @@ func toolConfirmationName(_ text: String) -> String? {
 
 func isAllowConfirmationButtonLabel(_ text: String) -> Bool {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    for prefix in ["允许", "Allow"] {
-        if trimmed == prefix { return true }
-        if trimmed.hasPrefix(prefix) {
+    let lowered = trimmed.lowercased()
+    if lowered.contains("always") || trimmed.contains("始终") || trimmed.contains("永久") {
+        return false
+    }
+    let exact: Set<String> = [
+        "允许", "允许访问", "允许一次", "同意",
+        "allow", "allow access", "allow once", "approve",
+    ]
+    if exact.contains(trimmed) || exact.contains(lowered) { return true }
+    for prefix in ["允许访问", "Allow Access", "允许", "Allow"] {
+        if trimmed == prefix || lowered == prefix.lowercased() { return true }
+        if trimmed.hasPrefix(prefix) || lowered.hasPrefix(prefix.lowercased()) {
             let rest = trimmed.dropFirst(prefix.count)
             if rest.hasPrefix("，") || rest.hasPrefix(",") {
                 return true
@@ -3723,7 +3788,9 @@ func isAllowConfirmationButtonLabel(_ text: String) -> Bool {
 }
 
 func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool {
-    if id == "tab_stop_允许" || id == "tab_stop_Allow" {
+    let idTrim = id.trimmingCharacters(in: .whitespacesAndNewlines)
+    let idLower = idTrim.lowercased()
+    if idTrim == "tab_stop_允许" || idTrim == "tab_stop_Allow" || idLower == "tab_stop_allowaccess" || idTrim == "tab_stop_允许访问" {
         return true
     }
     return isAllowConfirmationButtonLabel(title) || isAllowConfirmationButtonLabel(desc)
@@ -3760,13 +3827,21 @@ func permissionPromptMatchesTask(_ dialogText: String, targetDir: String, mountD
     }
     if tokens.isEmpty { return (false, "missing_target_dir") }
     let lowered = text.lowercased()
-    let markers = ["访问权限", "访问", "文件夹", "目录", "access to", "permission", "folder", "directory"]
+    let markers = ["访问权限", "访问", "文件夹", "目录", "想要访问", "允许访问", "授予", "access to", "wants to access", "allow access", "grant access", "permission", "folder", "directory"]
     let accessish = markers.contains { text.contains($0) || lowered.contains($0) }
     var matched: [String] = []
     for tok in tokens {
         let quoted = text.contains("“\(tok)”") || text.contains("\"\(tok)\"") || text.contains("「\(tok)」") || text.contains("『\(tok)』") || text.contains("'\(tok)'")
         let isPath = tok.contains("/") || tok.contains("\\")
-        if quoted || (isPath && text.contains(tok)) { matched.append(tok) }
+        var unquotedName = false
+        if !isPath && accessish && tok.count >= 3 {
+            let pattern = "(?<![\\w./-])\(NSRegularExpression.escapedPattern(for: tok))(?![\\w./-])"
+            if let regex = try? NSRegularExpression(pattern: pattern, options: []),
+               regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil {
+                unquotedName = true
+            }
+        }
+        if quoted || (isPath && text.contains(tok)) || unquotedName { matched.append(tok) }
     }
     if !matched.isEmpty { return (true, "matched:\(matched[0])") }
     if accessish { return (false, "folder_prompt_missing_target_dir") }
@@ -3811,7 +3886,7 @@ func allowToolConfirmation(_ window: AXUIElement) -> String? {
     for _ in 0..<cardParentLimit {
         guard let card = container, !CFEqual(card, window) else { return nil }
         let role = axString(card, kAXRoleAttribute)
-        if role != "AXGroup" && role != "AXSheet" { return nil }
+        if role != "AXGroup" && role != "AXSheet" && role != "AXDialog" { return nil }
         var buttons: [AXUIElement] = []
         axFindAll(card, maxDepth: cardParentLimit, pred: { el in
             guard axString(el, kAXRoleAttribute) == "AXButton",
@@ -3962,6 +4037,7 @@ if cmd == "conv-status" {
     var folderApproved = false
     var autoApproveDecision: String?
     var autoApproveReason: String?
+    var confirmationPrompt = ""
     if needsAttention && (allowTool || autoApprove || autoApproveOptOut) {
         if !isSelected { axPress(item.element) }
         let selected = waitUntil(timeoutSec: kConvSwitchTimeoutSec) {
@@ -3972,6 +4048,7 @@ if cmd == "conv-status" {
         }
         if selected, let window = getMainWindow(axApp) {
             let promptText = collectWindowPromptText(window)
+            confirmationPrompt = promptText
             let promptNeedle = String(taskPrompt.prefix(48)).trimmingCharacters(in: .whitespacesAndNewlines)
             let authorizedContext = taskPrompt.isEmpty
                 || promptText.contains(".gemini-task/")
@@ -4005,7 +4082,13 @@ if cmd == "conv-status" {
                     autoApproveDecision = "skipped"
                     autoApproveReason = matchReason
                 }
+            } else {
+                autoApproveDecision = "skipped"
+                autoApproveReason = "auto_approve_not_requested"
             }
+        } else {
+            autoApproveDecision = "skipped"
+            autoApproveReason = selected ? "main_window_missing" : "conversation_not_selected"
         }
     }
     let tStop0 = CFAbsoluteTimeGetCurrent()
@@ -4037,6 +4120,7 @@ if cmd == "conv-status" {
         folder_approved: folderApproved,
         auto_approve_decision: autoApproveDecision,
         auto_approve_reason: autoApproveReason,
+        confirmation_prompt: confirmationPrompt.isEmpty ? nil : String(confirmationPrompt.prefix(400)),
         step_timings_ms: [
             "ensure_sidebar_ms": ensureSidebarMs,
             "find_conv_ms": findConvMs,
