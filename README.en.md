@@ -29,7 +29,7 @@
     <img src="https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg" alt="macOS CI" />
   </a>
   <a href="./CHANGELOG.md">
-    <img src="https://img.shields.io/badge/Version-v1.5.3-1a1a17?style=flat-square" alt="Version v1.5.3" />
+    <img src="https://img.shields.io/badge/Version-v1.5.5-1a1a17?style=flat-square" alt="Version v1.5.5" />
   </a>
   <a href="./docs/setup.md">
     <img src="https://img.shields.io/badge/macOS-15%2B%20%C2%B7%20Apple%20Silicon-4e4d49?style=flat-square" alt="macOS 15+ Apple Silicon" />

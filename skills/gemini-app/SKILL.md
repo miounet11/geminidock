@@ -56,5 +56,5 @@ description: gapp 是本机 Gemini App。gappne 用 Neon，gappcar 用 Carbon，
 ## 常见退出码处理
 - `0`：成功完成，读 stdout 返回的 `result.md`。
 - `10`：缺少 macOS 辅助功能权限，提示用户到「系统设置 → 隐私与安全性 → 辅助功能」勾选终端和 `gemini-ax-helper`。
-- `13`：目录未关联到 Gemini App，或关闭自动建槽后仍无空闲槽。未连接时运行 `geminidock connect-folder --dir <父目录>` 或 `geminidock setup-roots`；已连接目录默认自动建槽，`GEMINIDOCK_AUTO_SLOT=0` 时再跑 `prepare-pool`。
+- `13`：目录未关联到 Gemini App，关闭自动建槽后仍无空闲槽，或自动建槽时文件夹菜单持续为空。未连接时运行 `geminidock connect-folder --dir <父目录>` 或 `geminidock setup-roots`；已连接目录默认自动建槽并在派发锁内重试空菜单，`GEMINIDOCK_AUTO_SLOT=0` 时再跑 `prepare-pool`。
 - `16` / `17` / `124`：对话未写完 `DONE` / 等人工确认超时 / 总超时，可先读已生成的 `result.md` 看做到哪，再用 `--conv-id` 追问续跑。

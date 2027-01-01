@@ -309,6 +309,7 @@ def _run_dispatch(
     out_path = logs_dir / f"out-{stamp}.log"
     log_path = logs_dir / f"run-{stamp}.log"
 
+    # GUI 互斥由 gemini-app-run 的 dispatch.lock 排队；此处立即拉起进程，避免 2 秒内连发 dispatch 时 MCP 同步等待互相堵住。
     cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", str(brief_path), "--timeout", str(timeout)]
     if conv_id:
         cmd.extend(["--conv-id", conv_id])

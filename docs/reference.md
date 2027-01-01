@@ -51,7 +51,7 @@ bash uninstall.sh [--dry-run] [--all]
 | `10` | 缺少辅助功能权限 | 在「系统设置 → 隐私与安全性 → 辅助功能」勾选宿主应用与 `gemini-ax-helper`（macOS 27.3+ 支持在「系统与 App 保护覆盖」中仅限定授权给 `Gemini.app`；升级过的应用先 `-` 删再 `+` 加） |
 | `11` | Gemini.app 不可用 | 未安装 `/Applications/Gemini.app` 或无法打开主窗口 |
 | `12` | 会话或任务模式异常 | 无法新建对话或切换任务模式 |
-| `13` | 目录未连、槽位全忙，或关闭自动建槽后仍无空闲槽 | 未连接时运行 `geminidock connect-folder --dir <父目录>` 或 `geminidock setup-roots`。已连接目录默认自动建槽；`GEMINIDOCK_AUTO_SLOT=0` 时再跑 `prepare-pool` |
+| `13` | 目录未连、槽位全忙、关闭自动建槽后仍无空闲槽，或自动建槽时文件夹菜单持续为空 | 未连接时运行 `geminidock connect-folder --dir <父目录>` 或 `geminidock setup-roots`。已连接目录默认自动建槽，空菜单会在派发锁内重试；`GEMINIDOCK_AUTO_SLOT=0` 时再跑 `prepare-pool` |
 | `14` | 发送提示词失败 | 后台写入 `AXValue` 或点击发送按钮失败 |
 | `15` | 助手编译或运行失败 | 执行 `xcode-select --install` 后重跑 `bash install.sh` |
 | `16` | 对话提前停顿无 `DONE` | 先读已生成的 `result.md`，拿到 `conv_id` 后用 `--conv-id` 追问续做 |
@@ -100,6 +100,8 @@ bash uninstall.sh [--dry-run] [--all]
 | `GEMINI_APP_RUN_ALLOW_OPEN_PANEL` | `0` | 设为 `1` 允许未连目录时回退系统文件选择框 |
 | `GEMINIDOCK_AUTO_APPROVE` | `1` | 托管任务默认按目录匹配自动点击「允许 / Allow」。设为 `0` 关闭，弹窗改由人工确认 |
 | `GEMINIDOCK_AUTO_SLOT` | `1` | 目录已连接但没有空闲复用槽时默认自动建槽。设为 `0` 则仅使用预热池，失败退 13 |
+| `GEMINIDOCK_AUTO_SLOT_RETRY_WAIT_SEC` | `1.2` | 自动建槽遇到空文件夹菜单或第二次建槽前的退避秒数 |
+| `GEMINIDOCK_UI_SETTLE_AFTER_SIBLING_SEC` | `0.45` | 拿到派发锁后，若兄弟进程刚做过 UI 操作，先等待的安定秒数 |
 | `GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC` | `20` | `dismiss-backup` 全局冷却秒数。冷却期内不抢 AX 锁；检测到备份横幅时立即检查 |
 | `GEMINI_APP_STATUS_AX_SKIP_SEC` | `90` | `status` / 等待轮询时，任务输出文件在该秒数内刚更新则跳过 AX 锁 |
 | `GEMINI_APP_DC_PORT` | `18765` | 可选 `desktop-commander` HTTP 网关监听端口 |

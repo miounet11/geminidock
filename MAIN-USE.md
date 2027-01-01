@@ -1,6 +1,6 @@
 # GeminiDock 使用说明
 
-本机 Gemini App 叫做 **gapp**。当前分叉版本是 **v1.5.3**：在 v1.5.2 之上修复无人值守退出码 13（已连接目录自动建槽）、dismiss-backup 锁争用、预防重启主窗口未就绪，以及退出码 17 确认弹窗覆盖与诊断日志，并继续保留 gapp 口令、Clavue / Grok 接入和 `geminidock restore`。日常派活按下面的最佳实践。文件夹连接、联网网关和规则放哪里，见后文。
+本机 Gemini App 叫做 **gapp**。当前分叉版本是 **v1.5.5**：在 v1.5.4 之上修复并发自动建槽时文件夹菜单为空导致的退出码 13，以及 `new_menu` 派发漏报模型档位，并继续保留 gapp 口令、Clavue / Grok 接入和 `geminidock restore`。日常派活按下面的最佳实践。文件夹连接、联网网关和规则放哪里，见后文。
 
 合并升级后，在仓库目录重跑 `bash install.sh --add-path`，再执行 `geminidock restore`，然后完全退出并重开宿主。
 
