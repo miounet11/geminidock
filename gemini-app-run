@@ -87,6 +87,18 @@ DISMISS_BACKUP_COOLDOWN_SEC = 20.0
 MIN_DISMISS_BACKUP_COOLDOWN_SEC = 0.0
 # 依据: 无空闲复用槽时自动建槽失败后再重试 1 次，避免一次菜单抖动直接退 13
 AUTO_SLOT_MAX_ATTEMPTS = 2
+# 依据: 并发兄弟派发刚改过窗口时，空菜单重试前退避 1.2s，避免立刻烧完 2 次建槽机会
+AUTO_SLOT_RETRY_WAIT_SEC = 1.2
+# 依据: 允许单测把建槽退避调到 0，避免 timeout=0.3min 用例被真实等待拖死
+MIN_AUTO_SLOT_RETRY_WAIT_SEC = 0.0
+# 依据: 拿到 dispatch.lock 后若兄弟进程 3s 内刚做过 UI 派发，先等 0.45s 再开文件夹菜单
+UI_SETTLE_AFTER_SIBLING_SEC = 0.45
+# 依据: 允许单测关闭兄弟派发后的 UI 安定等待
+MIN_UI_SETTLE_AFTER_SIBLING_SEC = 0.0
+# 依据: 兄弟 UI 动作结束后 3s 内视为窗口可能仍在重建，触发安定等待
+SIBLING_UI_RECENT_SEC = 3.0
+# 依据: 只回看 lock_hold.jsonl 末尾 40 条，足够覆盖并发派发且避免读完整滚动日志
+LOCK_HOLD_LOOKBACK_LINES = 40
 # 依据: 每 60 秒用侧边栏 desc / 正文 stop_button 轻量检查本件会话是否仍在跑,2 分钟内发现提前结束且巡检成本低; 实测: 单次 AX 轻量查询 <50ms,无截屏无全量 dump; 未验证: 15 并发满载下最优巡检间隔
 CONTINUE_CHECK_INTERVAL_SEC = 60.0
 # 依据: 允许单元测试调低续跑巡检间隔,防止极小值引发忙等; 实测: 0.2s 足够快; 未验证: 无
@@ -1885,11 +1897,13 @@ def dispatch_new_conversation_locked(
     allow_open_panel: bool,
     conv_title: str = "",
     app_tag: str = "",
+    model: str = "",
 ) -> tuple[int, dict, str]:
     """在 dispatch.lock 保护下排除所有已知旧会话并强制改开新对话重派一次。"""
     ensure_state_dirs()
     new_cid = ""
     with fair_lock("dispatch-new", LOCK_PRIORITY_LOW):
+        maybe_settle_ui_after_sibling()
         pool = load_pool()
         if reap_dead_pool_leases(pool):
             save_pool(pool)
@@ -1897,12 +1911,25 @@ def dispatch_new_conversation_locked(
         helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
         if mount_dir:
             helper_args += ["--mount-dir", mount_dir]
+        if model:
+            helper_args += ["--model", model]
         for cid in all_excluded:
             helper_args += ["--exclude-conv", cid]
         helper_args.append("--allow-folder-menu")
         if allow_open_panel:
             helper_args.append("--allow-open-panel")
         code, resp = run_helper_json(helper_args)
+        menu_attempts = 1
+        while (
+            code != 0
+            and is_unready_folder_menu_failure(code, resp)
+            and menu_attempts < AUTO_SLOT_MAX_ATTEMPTS
+        ):
+            menu_attempts += 1
+            wait_sec = get_auto_slot_retry_wait_sec()
+            if wait_sec > 0:
+                time.sleep(wait_sec)
+            code, resp = run_helper_json(helper_args)
         if code == 0 and resp.get("ok"):
             new_cid = resp.get("conv_id") or ""
             actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
@@ -2161,6 +2188,156 @@ def is_no_free_reusable_session(code: int, resp: dict | None) -> bool:
         "no idle conv",
     )
     return any(n in err for n in needles)
+
+
+def is_unready_folder_menu_failure(code: int, resp: dict | None) -> bool:
+    """目录已授权但文件夹菜单为空/未填充，常见于并发建槽刚改过窗口。"""
+    if int(code or 0) != 13 or not isinstance(resp, dict):
+        return False
+    if str(resp.get("folder_mode") or "") == "menu_empty":
+        return True
+    err = str(resp.get("error") or "")
+    needles = (
+        "文件夹菜单为空",
+        "菜单为空",
+        "未出现已填充的文件夹菜单",
+        "未在任务模式界面找到「文件夹」按钮",
+        "folder menu empty",
+        "menu_empty",
+    )
+    return any(n in err for n in needles)
+
+
+def is_auto_slot_retryable_failure(code: int, resp: dict | None) -> bool:
+    """自动建槽可重试：无空闲复用槽，或建槽时文件夹菜单尚未就绪。"""
+    return is_no_free_reusable_session(code, resp) or is_unready_folder_menu_failure(code, resp)
+
+
+def get_auto_slot_retry_wait_sec() -> float:
+    raw = os.environ.get("GEMINIDOCK_AUTO_SLOT_RETRY_WAIT_SEC", "").strip()
+    if raw:
+        try:
+            return max(MIN_AUTO_SLOT_RETRY_WAIT_SEC, float(raw))
+        except ValueError:
+            pass
+    return AUTO_SLOT_RETRY_WAIT_SEC
+
+
+def get_ui_settle_after_sibling_sec() -> float:
+    raw = os.environ.get("GEMINIDOCK_UI_SETTLE_AFTER_SIBLING_SEC", "").strip()
+    if raw:
+        try:
+            return max(MIN_UI_SETTLE_AFTER_SIBLING_SEC, float(raw))
+        except ValueError:
+            pass
+    return UI_SETTLE_AFTER_SIBLING_SEC
+
+
+_UI_MUTATING_LOCK_ACTIONS = {
+    "dispatch",
+    "dispatch-new",
+    "followup-dispatch",
+    "precheck-conv-status",
+    "conv-status",
+    "continue-conv",
+    "stop-conv",
+    "rename-conv",
+    "prepare-pool-slot",
+}
+
+
+def recent_foreign_ui_lock_hold(
+    *,
+    now_ts: float | None = None,
+    within_sec: float = SIBLING_UI_RECENT_SEC,
+    my_pid: int | None = None,
+) -> bool:
+    """兄弟进程刚释放过会改 Gemini 窗口的 AX 锁时返回 True。"""
+    path = LOCK_HOLD_LOG_FILE
+    if not path.is_file():
+        return False
+    now = time.time() if now_ts is None else float(now_ts)
+    me = os.getpid() if my_pid is None else int(my_pid)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for raw in reversed(lines[-LOCK_HOLD_LOOKBACK_LINES:]):
+        raw = raw.strip()
+        if not raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        try:
+            pid = int(entry.get("pid") or 0)
+            ts = float(entry.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        action = str(entry.get("action") or "")
+        if pid <= 0 or pid == me:
+            continue
+        if action not in _UI_MUTATING_LOCK_ACTIONS:
+            continue
+        age = now - ts
+        if 0.0 <= age <= float(within_sec):
+            return True
+        if age > float(within_sec):
+            break
+    return False
+
+
+def maybe_settle_ui_after_sibling(*, sleep_fn=None) -> float:
+    """拿到派发锁后，若兄弟进程刚动过窗口则短暂等待，降低空文件夹菜单概率。"""
+    wait_sec = get_ui_settle_after_sibling_sec()
+    if wait_sec <= 0:
+        return 0.0
+    if not recent_foreign_ui_lock_hold():
+        return 0.0
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
+    sleeper(wait_sec)
+    return wait_sec
+
+
+def apply_dispatch_model_readback(state: dict, resp: dict | None) -> None:
+    """把 helper 派发结果里的模型读回写入任务状态；缺字段时保持原值。"""
+    if not isinstance(resp, dict):
+        return
+    if "model_readable" in resp or resp.get("model_tier"):
+        tier = str(resp.get("model_tier") or "")
+        readable = bool(resp.get("model_readable")) if "model_readable" in resp else bool(tier)
+        state["model_tier"] = tier
+        state["model_readable"] = readable
+        if resp.get("model_changed") and tier:
+            eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {tier}")
+
+
+def refresh_model_readback_locked(state: dict, resp: dict | None, requested_model: str = "") -> dict:
+    """派发成功但仍无 model_tier 时，在仍持有 dispatch.lock 的前提下再读一次模型。
+
+    仅在调用方明确要求了具体模型（Neon/Carbon/Hydrogen 等）时回读，避免默认派发额外抢 AX。
+    """
+    apply_dispatch_model_readback(state, resp)
+    if state.get("model_tier"):
+        return resp if isinstance(resp, dict) else {}
+    wanted = (requested_model or "").strip()
+    if not wanted or wanted in {"default", "strongest"}:
+        return resp if isinstance(resp, dict) else {}
+    probe = probe_model_tier()
+    if probe.get("model_readable") and probe.get("model_tier"):
+        state["model_readable"] = True
+        state["model_tier"] = str(probe.get("model_tier") or "")
+        state["model_note"] = str(probe.get("message") or "dispatch_fallback_read_model")
+        if isinstance(resp, dict):
+            resp = dict(resp)
+            resp["model_tier"] = state["model_tier"]
+            resp["model_readable"] = True
+    elif "model_readable" not in (resp or {}):
+        state["model_readable"] = False
+        if not state.get("model_tier"):
+            state["model_tier"] = ""
+    return resp if isinstance(resp, dict) else {}
 
 
 _PROMPT_QUOTE_PAIRS = (("“", "”"), ('"', '"'), ("「", "」"), ("『", "』"), ("'", "'"))
@@ -3131,6 +3308,7 @@ def cmd_run(args) -> int:
             else:
                 if dispatch_enter_ts is None:
                     dispatch_enter_ts = time.time()
+                maybe_settle_ui_after_sibling()
                 pool = load_pool()
                 if reap_dead_pool_leases(pool):
                     save_pool(pool)
@@ -3168,11 +3346,7 @@ def cmd_run(args) -> int:
                             timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
                         )
                         if c_code == 0 and c_resp.get("ok") and c_resp.get("continued"):
-                            if c_resp.get("model_tier"):
-                                state["model_tier"] = str(c_resp.get("model_tier"))
-                                state["model_readable"] = bool(c_resp.get("model_readable", True))
-                                if c_resp.get("model_changed"):
-                                    eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {state['model_tier']}")
+                            c_resp = refresh_model_readback_locked(state, c_resp, requested_model=effective_model)
                             code = 0
                             resp = dict(c_resp)
                             resp["dispatch_mode"] = "followup"
@@ -3319,6 +3493,7 @@ def cmd_run(args) -> int:
                     code = 13
                     resp = {"ok": False, "code": 13, "error": f"等待派发锁超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     break
+                maybe_settle_ui_after_sibling()
                 pool = load_pool()
                 if reap_dead_pool_leases(pool):
                     save_pool(pool)
@@ -3341,30 +3516,25 @@ def cmd_run(args) -> int:
                     code = 13
                     resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                 else:
-                    helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
-                    if mount_dir:
-                        helper_args += ["--mount-dir", mount_dir]
-                    if effective_model:
-                        helper_args += ["--model", effective_model]
-                    for cid in preferred_convs:
-                        helper_args += ["--preferred-conv", cid]
-                    for cid in excluded_convs:
-                        helper_args += ["--exclude-conv", cid]
-                    if allow_folder_menu or force_new_conv or auto_slot_mode:
-                        helper_args.append("--allow-folder-menu")
-                    if allow_open_panel:
-                        helper_args.append("--allow-open-panel")
+                    def _build_dispatch_helper_args(use_folder_menu: bool) -> list[str]:
+                        helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
+                        if mount_dir:
+                            helper_args += ["--mount-dir", mount_dir]
+                        if effective_model:
+                            helper_args += ["--model", effective_model]
+                        for cid in preferred_convs:
+                            helper_args += ["--preferred-conv", cid]
+                        for cid in excluded_convs:
+                            helper_args += ["--exclude-conv", cid]
+                        if use_folder_menu:
+                            helper_args.append("--allow-folder-menu")
+                        if allow_open_panel:
+                            helper_args.append("--allow-open-panel")
+                        return helper_args
 
-                    code, resp = run_helper_json(
-                        helper_args,
-                        timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
-                    )
-                    if code == 0 and resp.get("ok"):
-                        if resp.get("model_tier"):
-                            state["model_tier"] = str(resp.get("model_tier"))
-                            state["model_readable"] = bool(resp.get("model_readable", True))
-                            if resp.get("model_changed"):
-                                eprint(f"[gemini-app-run] 已零弹窗切换模型 -> {state['model_tier']}")
+                    def _lease_successful_dispatch(dispatch_resp: dict) -> None:
+                        nonlocal leased_conv_id, rename_ok, rename_err, resp
+                        resp = refresh_model_readback_locked(state, dispatch_resp, requested_model=effective_model)
                         cid = resp.get("conv_id") or ""
                         actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
                         if cid:
@@ -3389,29 +3559,79 @@ def cmd_run(args) -> int:
                             leased_conv_id = cid
                             if conv_title:
                                 rename_ok, rename_err = rename_conversation_best_effort(cid, conv_title)
-                    elif code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
-                        bad_cid = resp.get("conv_id") or ""
-                        if bad_cid:
-                            local_excluded_convs.add(bad_cid)
-                            entry = pool.get("conversations", {}).get(bad_cid)
-                            if isinstance(entry, dict):
-                                entry["last_done"] = False
-                                entry["last_outcome"] = "failed"
-                                save_pool(pool)
-                    elif code == 13 and resp.get("invalid_convs"):
-                        invalid_list = [str(c) for c in (resp.get("invalid_convs") or []) if c]
-                        if invalid_list:
-                            dirty_pool = False
-                            for bad_cid in invalid_list:
+
+                    use_folder_menu = bool(allow_folder_menu or force_new_conv or auto_slot_mode)
+                    helper_args = _build_dispatch_helper_args(use_folder_menu)
+                    code, resp = run_helper_json(
+                        helper_args,
+                        timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
+                    )
+                    if code == 0 and resp.get("ok"):
+                        _lease_successful_dispatch(resp)
+                    else:
+                        # 复用失败或空菜单时，仍持有 dispatch.lock 立刻自动建槽，避免兄弟派发插入改窗。
+                        while (
+                            mount_dir
+                            and (auto_slot_enabled() or allow_folder_menu or auto_slot_mode or force_new_conv)
+                            and is_auto_slot_retryable_failure(code, resp)
+                            and auto_slot_attempts < AUTO_SLOT_MAX_ATTEMPTS
+                            and time.time() < dispatch_deadline_ts
+                        ):
+                            auto_slot_attempts += 1
+                            auto_slot_mode = True
+                            if is_unready_folder_menu_failure(code, resp):
+                                eprint(
+                                    f"[gemini-app-run] 目录 {project_dir} 已挂载到 {mount_dir}，"
+                                    f"但文件夹菜单尚未就绪；自动建槽重试（第 {auto_slot_attempts}/{AUTO_SLOT_MAX_ATTEMPTS} 次）。"
+                                )
+                            else:
+                                eprint(
+                                    f"[gemini-app-run] 目录 {project_dir} 已挂载到 {mount_dir}，但没有空闲可复用会话；"
+                                    f"自动建槽（第 {auto_slot_attempts}/{AUTO_SLOT_MAX_ATTEMPTS} 次）。"
+                                    f"若需仅使用预热池，设置 GEMINIDOCK_AUTO_SLOT=0。"
+                                )
+                            wait_sec = get_auto_slot_retry_wait_sec() if auto_slot_attempts > 1 or is_unready_folder_menu_failure(code, resp) else 0.0
+                            if wait_sec > 0:
+                                wait_sec = min(wait_sec, max(0.0, dispatch_deadline_ts - time.time()))
+                                if wait_sec > 0:
+                                    time.sleep(wait_sec)
+                            rem_dispatch = dispatch_deadline_ts - time.time()
+                            if rem_dispatch <= 0:
+                                code = 13
+                                resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
+                                break
+                            helper_args = _build_dispatch_helper_args(True)
+                            code, resp = run_helper_json(
+                                helper_args,
+                                timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
+                            )
+                            if code == 0 and resp.get("ok"):
+                                _lease_successful_dispatch(resp)
+                                break
+                    if not (code == 0 and resp.get("ok")):
+                        if code == 14 and resp.get("dispatch_mode", "reuse") != "new_menu" and not is_maybe_sent(resp) and redispatch_count < MAX_REDISPATCH_NEW_CONV:
+                            bad_cid = resp.get("conv_id") or ""
+                            if bad_cid:
                                 local_excluded_convs.add(bad_cid)
                                 entry = pool.get("conversations", {}).get(bad_cid)
                                 if isinstance(entry, dict):
                                     entry["last_done"] = False
-                                    entry["last_outcome"] = "mount_mismatch"
-                                    dirty_pool = True
-                            if dirty_pool:
-                                save_pool(pool)
-                            eprint(f"[gemini-app-run] 已从复用候选剔除目录不匹配槽位：{', '.join(invalid_list)}")
+                                    entry["last_outcome"] = "failed"
+                                    save_pool(pool)
+                        elif code == 13 and resp.get("invalid_convs"):
+                            invalid_list = [str(c) for c in (resp.get("invalid_convs") or []) if c]
+                            if invalid_list:
+                                dirty_pool = False
+                                for bad_cid in invalid_list:
+                                    local_excluded_convs.add(bad_cid)
+                                    entry = pool.get("conversations", {}).get(bad_cid)
+                                    if isinstance(entry, dict):
+                                        entry["last_done"] = False
+                                        entry["last_outcome"] = "mount_mismatch"
+                                        dirty_pool = True
+                                if dirty_pool:
+                                    save_pool(pool)
+                                eprint(f"[gemini-app-run] 已从复用候选剔除目录不匹配槽位：{', '.join(invalid_list)}")
 
             if code == 0 and resp.get("ok"):
                 break
@@ -3459,22 +3679,6 @@ def cmd_run(args) -> int:
                 if app_closed_during_wait or (gemini_was_running and not get_gemini_app_pids()):
                     resp = {"ok": False, "code": 13, "error": "检测到 Gemini.app 已被手动关闭，主动停止派发重试并避免强制拉起。"}
                     break
-                continue
-            if (
-                code == 13
-                and mount_dir
-                and auto_slot_enabled()
-                and is_no_free_reusable_session(code, resp)
-                and auto_slot_attempts < AUTO_SLOT_MAX_ATTEMPTS
-                and time.time() < dispatch_deadline_ts
-            ):
-                auto_slot_attempts += 1
-                auto_slot_mode = True
-                eprint(
-                    f"[gemini-app-run] 目录 {project_dir} 已挂载到 {mount_dir}，但没有空闲可复用会话；"
-                    f"自动建槽（第 {auto_slot_attempts}/{AUTO_SLOT_MAX_ATTEMPTS} 次）。"
-                    f"若需仅使用预热池，设置 GEMINIDOCK_AUTO_SLOT=0。"
-                )
                 continue
             if code == 13 and mount_dir and not auto_slot_enabled() and is_no_free_reusable_session(code, resp):
                 resp = dict(resp)
@@ -4032,6 +4236,7 @@ def cmd_run(args) -> int:
                                             allow_open_panel,
                                             conv_title=conv_title,
                                             app_tag=app_tag,
+                                            model=effective_model,
                                         )
                                         if r_code == 0 and r_resp.get("ok"):
                                             leased_conv_id = new_cid

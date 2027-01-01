@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux 可跑的 v1.5.3 无人值守可靠性单测：不依赖 Swift / macOS GUI。"""
+"""Linux 可跑的无人值守可靠性单测：不依赖 Swift / macOS GUI。"""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ def load_cli(state_dir: Path):
     mod.TASKS_DIR = state_dir / "tasks"
     mod.LOCK_FILE = state_dir / "dispatch.lock"
     mod.LOCK_QUEUE_DIR = state_dir / "lock_queue"
+    mod.LOCK_HOLD_LOG_FILE = state_dir / "lock_hold.jsonl"
     mod.POOL_FILE = state_dir / "conv_pool.json"
     mod.ensure_state_dirs()
     return mod
@@ -90,21 +91,51 @@ if cmd == "dispatch":
                 "mount_dir": mount,
             }, ensure_ascii=False))
             sys.exit(13)
+        empty_fails = int(os.environ.get("FAKE_NEW_MENU_EMPTY_FAILS", "0") or "0")
+        if empty_fails > 0:
+            cnt_f = log_file.with_suffix(".menu_empty_count")
+            seen = int(cnt_f.read_text(encoding="utf-8").strip()) if cnt_f.exists() else 0
+            if seen < empty_fails:
+                cnt_f.write_text(str(seen + 1), encoding="utf-8")
+                print(json.dumps({
+                    "ok": False, "code": 13,
+                    "error": f"目标目录 {mount} 已在 Gemini 授权列表中，但文件夹菜单为空（菜单未就绪）",
+                    "folder_mode": "menu_empty",
+                    "dispatch_mode": "new_menu",
+                    "mount_dir": mount,
+                }, ensure_ascii=False))
+                sys.exit(13)
         conv_id = "sidebar.conversation.c_auto001"
         task_root = Path(target) / ".gemini-task"
         if task_root.is_dir():
             for sub in sorted(task_root.iterdir()):
                 if sub.is_dir() and (sub / "brief.md").is_file() and not (sub / "result.md").exists():
                     (sub / "result.md").write_text("auto_slot\nDONE\n", encoding="utf-8")
-        print(json.dumps({
+        req_model = arg_val("--model")
+        out = {
             "ok": True, "code": 0, "folder_mode": "parent",
             "mount_dir": mount, "target_dir": target,
             "conv_id": conv_id, "dispatch_mode": "new_menu",
             "foreground_sec": 0.0, "backup_skipped": False,
-        }, ensure_ascii=False))
+        }
+        if req_model and os.environ.get("FAKE_NEW_MENU_OMIT_MODEL") != "1":
+            out["model_tier"] = req_model
+            out["model_readable"] = True
+        print(json.dumps(out, ensure_ascii=False))
         sys.exit(0)
     print(json.dumps({"ok": False, "code": 2, "error": "dispatch needs FAKE_SIMULATE_NEW_MENU"}))
     sys.exit(2)
+
+if cmd == "read-model":
+    readable = os.environ.get("FAKE_MODEL_READABLE", "0") == "1"
+    tier = os.environ.get("FAKE_MODEL_TIER", "")
+    print(json.dumps({
+        "ok": True, "code": 0,
+        "model_readable": readable,
+        "model_tier": tier,
+        "message": "readable" if readable else "unreadable",
+    }, ensure_ascii=False))
+    sys.exit(0)
 
 if cmd == "dismiss-backup-prompt":
     print(json.dumps({"ok": True, "code": 0, "backup_skipped": False}, ensure_ascii=False))
@@ -338,6 +369,8 @@ class TestUnattendedReliability(unittest.TestCase):
         env["FAKE_SIMULATE_NEW_MENU"] = "1"
         env["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.project)])
         env.pop("GEMINIDOCK_AUTO_SLOT", None)
+        env["GEMINIDOCK_AUTO_SLOT_RETRY_WAIT_SEC"] = "0"
+        env["GEMINIDOCK_UI_SETTLE_AFTER_SIBLING_SEC"] = "0"
         proc = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.project), "--brief", str(self.brief), "--timeout", "0.3", "--poll", "0.2"],
             env=env, capture_output=True, text=True,
@@ -357,6 +390,8 @@ class TestUnattendedReliability(unittest.TestCase):
         env["FAKE_HELPER_LOG"] = str(self.log_file)
         env["FAKE_SIMULATE_NEW_MENU"] = "1"
         env["GEMINIDOCK_AUTO_SLOT"] = "0"
+        env["GEMINIDOCK_AUTO_SLOT_RETRY_WAIT_SEC"] = "0"
+        env["GEMINIDOCK_UI_SETTLE_AFTER_SIBLING_SEC"] = "0"
         proc = subprocess.run(
             [str(CLI_BIN), "--dir", str(self.project), "--brief", str(self.brief), "--timeout", "0.3", "--poll", "0.2"],
             env=env, capture_output=True, text=True,
@@ -379,6 +414,159 @@ class TestUnattendedReliability(unittest.TestCase):
             "error": f"no free reusable session mounted on {self.project}",
         }))
         self.assertFalse(self.mod.is_no_free_reusable_session(13, {"pool_all_busy": True, "error": "busy"}))
+        self.assertTrue(self.mod.is_unready_folder_menu_failure(13, {
+            "folder_mode": "menu_empty",
+            "error": "目标目录已授权，但文件夹菜单为空",
+        }))
+        self.assertTrue(self.mod.is_auto_slot_retryable_failure(13, {
+            "dispatch_mode": "new_menu",
+            "folder_mode": "menu_empty",
+            "error": "文件夹菜单为空",
+        }))
+        self.assertFalse(self.mod.is_unready_folder_menu_failure(13, {
+            "folder_mode": "menu_mismatch",
+            "error": "当前文件夹菜单未出现匹配项",
+        }))
+
+    def _auto_slot_env(self, extra=None):
+        env = dict(os.environ)
+        env["GEMINI_APP_RUN_STATE_DIR"] = str(self.state_dir)
+        env["GEMINI_APP_RUN_HELPER_BIN"] = str(self.fake_helper)
+        env["FAKE_HELPER_LOG"] = str(self.log_file)
+        env["FAKE_SIMULATE_NEW_MENU"] = "1"
+        env["FAKE_CONNECTED_FOLDERS"] = json.dumps([str(self.project)])
+        env["GEMINIDOCK_AUTO_SLOT_RETRY_WAIT_SEC"] = "0"
+        env["GEMINIDOCK_UI_SETTLE_AFTER_SIBLING_SEC"] = "0"
+        env.pop("GEMINIDOCK_AUTO_SLOT", None)
+        if extra:
+            env.update(extra)
+        return env
+
+    def test_auto_slot_retries_empty_folder_menu_then_succeeds(self):
+        env = self._auto_slot_env({"FAKE_NEW_MENU_EMPTY_FAILS": "1"})
+        proc = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.project), "--brief", str(self.brief), "--timeout", "0.3", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        self.assertIn("文件夹菜单尚未就绪", proc.stderr)
+        logs = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        dispatches = [r for r in logs if r["cmd"] == "dispatch"]
+        self.assertGreaterEqual(len(dispatches), 3, dispatches)
+        self.assertNotIn("--allow-folder-menu", dispatches[0]["args"])
+        self.assertIn("--allow-folder-menu", dispatches[1]["args"])
+        self.assertIn("--allow-folder-menu", dispatches[2]["args"])
+
+    def test_auto_slot_empty_menu_exhausts_retries_with_exit_13(self):
+        env = self._auto_slot_env({"FAKE_NEW_MENU_EMPTY_FAILS": "9"})
+        proc = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.project), "--brief", str(self.brief), "--timeout", "0.3", "--poll", "0.2"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 13, (proc.stdout, proc.stderr))
+        self.assertIn("文件夹菜单为空", proc.stderr)
+        logs = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        folder_menu_dispatches = [
+            r for r in logs if r["cmd"] == "dispatch" and "--allow-folder-menu" in r["args"]
+        ]
+        self.assertEqual(len(folder_menu_dispatches), 2, folder_menu_dispatches)
+
+    def test_concurrent_auto_slot_serializes_and_recovers_from_empty_menu(self):
+        env = self._auto_slot_env({"FAKE_NEW_MENU_EMPTY_FAILS": "1"})
+        procs = [
+            subprocess.Popen(
+                [str(CLI_BIN), "--dir", str(self.project), "--brief", str(self.brief), "--timeout", "0.4", "--poll", "0.2"],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            for _ in range(2)
+        ]
+        results = []
+        try:
+            for pr in procs:
+                out, err = pr.communicate(timeout=20)
+                results.append((pr.returncode, out, err))
+        finally:
+            for pr in procs:
+                if pr.poll() is None:
+                    pr.kill()
+        self.assertTrue(all(rc == 0 for rc, _o, _e in results), results)
+        logs = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        dispatches = [r for r in logs if r["cmd"] == "dispatch"]
+        self.assertGreaterEqual(len(dispatches), 3, dispatches)
+        hold_path = self.state_dir / "lock_hold.jsonl"
+        self.assertTrue(hold_path.is_file(), "并发派发应写入 lock_hold.jsonl")
+        holds = [json.loads(line) for line in hold_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        dispatch_holds = [h for h in holds if h.get("action") == "dispatch"]
+        self.assertGreaterEqual(len(dispatch_holds), 2, dispatch_holds)
+
+    def test_sibling_ui_settle_detects_foreign_dispatch_hold(self):
+        hold_path = self.state_dir / "lock_hold.jsonl"
+        now = time.time()
+        hold_path.write_text(json.dumps({
+            "ts": now - 0.2,
+            "pid": os.getpid() + 99999,
+            "action": "dispatch",
+            "priority": 1,
+            "wait_sec": 0.0,
+            "hold_sec": 1.5,
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.assertTrue(self.mod.recent_foreign_ui_lock_hold(now_ts=now, within_sec=3.0, my_pid=os.getpid()))
+        old_settle = os.environ.get("GEMINIDOCK_UI_SETTLE_AFTER_SIBLING_SEC")
+        os.environ.pop("GEMINIDOCK_UI_SETTLE_AFTER_SIBLING_SEC", None)
+        slept = []
+        try:
+            waited = self.mod.maybe_settle_ui_after_sibling(sleep_fn=lambda sec: slept.append(sec))
+        finally:
+            if old_settle is None:
+                os.environ.pop("GEMINIDOCK_UI_SETTLE_AFTER_SIBLING_SEC", None)
+            else:
+                os.environ["GEMINIDOCK_UI_SETTLE_AFTER_SIBLING_SEC"] = old_settle
+        self.assertGreater(waited, 0.0)
+        self.assertEqual(slept, [self.mod.UI_SETTLE_AFTER_SIBLING_SEC])
+
+        hold_path.write_text(json.dumps({
+            "ts": now - 30.0,
+            "pid": os.getpid() + 99999,
+            "action": "dispatch",
+            "priority": 1,
+            "wait_sec": 0.0,
+            "hold_sec": 1.5,
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        self.assertFalse(self.mod.recent_foreign_ui_lock_hold(now_ts=now, within_sec=3.0, my_pid=os.getpid()))
+
+    def test_new_menu_dispatch_falls_back_to_read_model_when_helper_omits_tier(self):
+        env = self._auto_slot_env({
+            "FAKE_NEW_MENU_OMIT_MODEL": "1",
+            "FAKE_MODEL_READABLE": "1",
+            "FAKE_MODEL_TIER": "Neon",
+        })
+        proc = subprocess.run(
+            [
+                str(CLI_BIN), "--dir", str(self.project), "--brief", str(self.brief),
+                "--model", "Neon", "--timeout", "0.3", "--poll", "0.2",
+            ],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+        st = json.loads(next((self.state_dir / "tasks").glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(st.get("requested_model_tier"), "Neon", st)
+        self.assertEqual(st.get("model_tier"), "Neon", st)
+        self.assertTrue(st.get("model_readable"), st)
+        logs = [json.loads(line) for line in self.log_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertTrue(any(r["cmd"] == "read-model" for r in logs), logs)
+
+    def test_ax_helper_retries_unready_folder_menu_and_reads_model_on_new_menu(self):
+        src = (WORK_DIR / "ax_helper.swift").read_text(encoding="utf-8")
+        self.assertIn("folderMenuLooksPopulated", src)
+        self.assertIn("kFolderMenuOpenMaxAttempts", src)
+        self.assertIn("connectFolderViaMenuOnce", src)
+        self.assertIn("readCurrentModelNameWithRetry", src)
+        new_menu_idx = src.index('dispatchMode = "new_menu"')
+        new_menu_block = src[new_menu_idx:src.index("} else {", new_menu_idx)]
+        self.assertIn("selectModelIfNeeded", new_menu_block)
+        self.assertIn("model_tier:", new_menu_block)
+        self.assertIn("model_readable:", new_menu_block)
+        self.assertIn("仅有 performAction", src)
 
     def test_dismiss_backup_lock_throttling(self):
         old = os.environ.get("GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC")

@@ -29,7 +29,7 @@ _零反代 · 零弹窗 · 原生 Swift `AXUIElement` · 并发非阻塞 stdio M
     <img src="https://github.com/hejingzhouai/geminidock/actions/workflows/ci.yml/badge.svg" alt="macOS CI" />
   </a>
   <a href="./CHANGELOG.md">
-    <img src="https://img.shields.io/badge/Version-v1.5.3-1a1a17?style=flat-square" alt="Version v1.5.3" />
+    <img src="https://img.shields.io/badge/Version-v1.5.5-1a1a17?style=flat-square" alt="Version v1.5.5" />
   </a>
   <a href="./docs/setup.md">
     <img src="https://img.shields.io/badge/macOS-15%2B%20%C2%B7%20Apple%20Silicon-4e4d49?style=flat-square" alt="macOS 15+ Apple Silicon" />
@@ -256,7 +256,7 @@ bash install.sh && bash scripts/doctor.sh
 | **非 Apple Silicon / macOS < 15** | 官方 `/Applications/Gemini.app` 仅支持 M 系列芯片与 macOS 15+ | Intel / Windows 无法跑核心模块；Windows 可看 [GemLatch](https://github.com/DicSeek/gemlatch)，Colab 扩展可单独使用 |
 | **退出码 `10`** | 宿主或 `gemini-ax-helper` 缺少辅助功能授权，或升级后签名失效 | 跑 `bash scripts/doctor.sh` 确认宿主名，在「辅助功能」里先 **`-` 删除再 `+` 重加** |
 | **Gatekeeper 拦截弹窗** | 预编译副本带 `com.apple.quarantine` 隔离标记 | 装 `xcode-select --install` 后重跑 `bash install.sh` 本机编译消除 |
-| **退出码 `13`** | 目录未连接、槽位全忙达到重试上限、关闭了自动建槽后仍无空闲槽、或手动关闭了 Gemini.app | 未连接时运行 `geminidock connect-folder --dir <父目录>` 或 `geminidock setup-roots`。已连接目录默认自动建槽；`GEMINIDOCK_AUTO_SLOT=0` 时再跑 `geminidock prepare-pool --dir <父目录> --count 2` |
+| **退出码 `13`** | 目录未连接、槽位全忙达到重试上限、关闭了自动建槽后仍无空闲槽、自动建槽时文件夹菜单持续为空、或手动关闭了 Gemini.app | 未连接时运行 `geminidock connect-folder --dir <父目录>` 或 `geminidock setup-roots`。已连接目录默认自动建槽，空菜单会在派发锁内重试；`GEMINIDOCK_AUTO_SLOT=0` 时再跑 `geminidock prepare-pool --dir <父目录> --count 2` |
 | **退出码 `14`（含 `MAYBE_SENT`）** | 已点发送但 UI 未及时清空，为防重复派发未再重试 | 先检查对应对话是否已收到任务，再决定追问或重派 |
 | **退出码 `16` / `17` / `124`** | 对话提前停顿无 `DONE` / 等人工确认超时 / 总超时 | 读已生成的 `result.md`，用 `geminidock status --all` 拿 `conv_id` 追问续跑 |
 

@@ -210,12 +210,29 @@ if cmd == "dispatch":
                 "pool_all_busy": False,
             }, ensure_ascii=False))
             sys.exit(13)
+        empty_fails = int(os.environ.get("FAKE_NEW_MENU_EMPTY_FAILS", "0") or "0")
+        if empty_fails > 0:
+            empty_f = log_file.with_suffix(".menu_empty_count")
+            seen = int(empty_f.read_text(encoding="utf-8").strip()) if empty_f.exists() else 0
+            if seen < empty_fails:
+                empty_f.write_text(str(seen + 1), encoding="utf-8")
+                print(json.dumps({
+                    "ok": False,
+                    "code": 13,
+                    "error": f"目标目录 {mount or target} 已在 Gemini 授权列表中，但文件夹菜单为空（菜单未就绪）",
+                    "folder_mode": "menu_empty",
+                    "dispatch_mode": "new_menu",
+                    "mount_dir": mount or target,
+                    "target_dir": target,
+                }, ensure_ascii=False))
+                sys.exit(13)
         cnt_f = log_file.with_suffix(".new_menu_count")
         cnt = int(cnt_f.read_text(encoding="utf-8").strip()) if cnt_f.exists() else 0
         cnt += 1
         cnt_f.write_text(str(cnt), encoding="utf-8")
         conv_id = f"sidebar.conversation.c_new{cnt:03d}"
-        print(json.dumps({
+        req_model = arg_val("--model")
+        new_menu_out = {
             "ok": True,
             "code": 0,
             "folder_mode": mode,
@@ -230,7 +247,12 @@ if cmd == "dispatch":
             "gemini_prev_state": os.environ.get("FAKE_GEMINI_PREV_STATE", "minimized"),
             "restore_steps": ["minimize_gemini", "reactivate_prev_app", "restore_prev_focus"],
             "restore_sec": 0.05,
-        }, ensure_ascii=False))
+        }
+        if req_model and os.environ.get("FAKE_NEW_MENU_OMIT_MODEL") != "1":
+            new_menu_out["model_tier"] = req_model
+            new_menu_out["model_readable"] = True
+            new_menu_out["model_changed"] = True
+        print(json.dumps(new_menu_out, ensure_ascii=False))
         sys.exit(0)
 
     conv_id = preferred_convs[0] if (simulate_new_menu and preferred_convs) else os.environ.get("FAKE_CONV_ID", "sidebar.conversation.c_fake001")
@@ -625,10 +647,16 @@ class TestGeminiAppRunBackground(unittest.TestCase):
             "GEMINI_APP_STATUS_AX_SKIP_SEC",
             "GEMINIDOCK_AUTO_SLOT",
             "GEMINIDOCK_DISMISS_BACKUP_COOLDOWN_SEC",
+            "GEMINIDOCK_AUTO_SLOT_RETRY_WAIT_SEC",
+            "GEMINIDOCK_UI_SETTLE_AFTER_SIBLING_SEC",
+            "FAKE_NEW_MENU_EMPTY_FAILS",
+            "FAKE_NEW_MENU_OMIT_MODEL",
         ):
             env.pop(k, None)
         # 依据: 既有巡检用例依赖 conv-status，默认关掉 90s 免 AX 窗口以免误伤。
         env["GEMINI_APP_STATUS_AX_SKIP_SEC"] = "0"
+        env["GEMINIDOCK_AUTO_SLOT_RETRY_WAIT_SEC"] = "0"
+        env["GEMINIDOCK_UI_SETTLE_AFTER_SIBLING_SEC"] = "0"
         if extra:
             env.update(extra)
         return env
@@ -3285,6 +3313,12 @@ function run(argv) {
             "DISMISS_BACKUP_COOLDOWN_SEC",
             "MIN_DISMISS_BACKUP_COOLDOWN_SEC",
             "AUTO_SLOT_MAX_ATTEMPTS",
+            "AUTO_SLOT_RETRY_WAIT_SEC",
+            "MIN_AUTO_SLOT_RETRY_WAIT_SEC",
+            "UI_SETTLE_AFTER_SIBLING_SEC",
+            "MIN_UI_SETTLE_AFTER_SIBLING_SEC",
+            "SIBLING_UI_RECENT_SEC",
+            "LOCK_HOLD_LOOKBACK_LINES",
             "MAX_TOTAL_CONTINUE_COUNT",
         )
         for name in new_consts:

@@ -34,7 +34,11 @@ let kDefaultPollIntervalMs: UInt32 = 80 // 依据: 兼顾 AX IPC 开销与响应
 let kMenuPollIntervalMs: UInt32 = 25 // 依据: 仅在显式 prepare-pool / --allow-folder-menu 建槽时轮询 AXMenu; 实测: 20-30ms 轮询可快速点选关闭; 未验证: 满载时最优间隔
 let kFolderMenuPressTimeoutSec: Float = 4.0 // 依据: ConnectedFolderNSMenu 走同步 NSMenu.popUp 会阻塞 AXPress 返回,仅限显式建槽路径使用; 实测: 点选后 0.34-0.61s 返回; 未验证: 目录 >50 个时耗时
 let kFolderMenuAppearTimeoutSec: Double = 2.5 // 依据: 显式建槽路径等待 AXMenu 出现上限; 实测: 0.16-0.33s 出现; 未验证: 极高负载首次弹窗上限
+let kFolderMenuOpenMaxAttempts = 3 // 依据: 并发派发后菜单可能先露出 performAction 再填充已授权路径；同一建槽内最多重开 3 次
+let kFolderMenuRetryBackoffUs: UInt32 = 220_000 // 依据: 重开文件夹菜单前等待 SwiftUI 填入已授权目录项；220ms 覆盖常见菜单重建
 let kMenuCloseWaitSec: Double = 3.0 // 依据: 显式建槽路径点选或取消菜单后等待异步 AXPress 收尾; 实测: 0.16-0.27s 返回; 未验证: 异常卡死场景
+let kModelReadRetryTimeoutSec: Double = 1.6 // 依据: 新建对话或切模型后 tab_stop_model_selector 可能短暂不可读；派发与 read-model 短重试上限
+let kModelReadRetryIntervalUs: UInt32 = 80_000 // 依据: 模型选择器重试间隔 80ms，与默认 AX 轮询一致且不拖慢 Next Model 循环
 let kMainWindowMinHeight: CGFloat = 200 // 依据: 过滤迷你对话/工具浮层窗口; 实测: 主窗口高度 882-893px; 未验证: 极小缩放窗口
 let kAppLaunchTimeoutSec: Double = 15.0 // 依据: 冷启动 Gemini.app 预留; 实测: 已运行时 0s; 未验证: 冷机首次启动耗时
 let kWindowAppearTimeoutSec: Double = 5.0 // 依据: 无主窗口时后台重建主窗口等待上限; 实测: 已有窗口 0s; 未验证: 关窗重建极限耗时
@@ -1955,7 +1959,11 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
         }
     }
 
-    return true
+    // 新建对话后文件夹按钮可能晚于任务模式标记出现；建槽前等到按钮或已选目录芯片，避免立刻打开空菜单。
+    return waitUntil(timeoutSec: 2.0, intervalMs: 80) {
+        guard let w = getMainWindow(axApp) else { return false }
+        return findFolderButton(w) != nil || hasRemoveFolderButton(w)
+    }
 }
 
 // MARK: - Model Selector Helpers (Zero-Popup via AXMenuBar Next Model)
@@ -1986,11 +1994,22 @@ func findModelSelectorButton(_ window: AXUIElement) -> AXUIElement? {
 }
 
 func parseModelNameFromSelector(_ btn: AXUIElement) -> String {
-    let raw = [
+    var candidates = [
         axString(btn, kAXDescriptionAttribute),
         axString(btn, kAXTitleAttribute),
         axString(btn, kAXValueAttribute),
-    ].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+    ]
+    if candidates.allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+        var texts: [AXUIElement] = []
+        axFindAll(btn, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXStaticText" }, out: &texts)
+        for t in texts {
+            let v = axString(t, kAXValueAttribute)
+            if !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                candidates.append(v)
+            }
+        }
+    }
+    let raw = candidates.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty { return "" }
     let suffixes = ["，选择模型", ", 选择模型", "，Select model", ", Select model", "选择模型", "Select model"]
@@ -2007,6 +2026,22 @@ func readCurrentModelName(_ axApp: AXUIElement) -> String? {
     guard let mw = getMainWindow(axApp), let btn = findModelSelectorButton(mw) else { return nil }
     let name = parseModelNameFromSelector(btn)
     return name.isEmpty ? nil : name
+}
+
+/// 派发 / read-model 用：选择器可能在窗口刚切完时短暂空白，短重试后再判定不可读。
+/// 不用于 Next Model 轮询，避免把切档等待放大到秒级。
+func readCurrentModelNameWithRetry(_ axApp: AXUIElement, timeoutSec: Double = kModelReadRetryTimeoutSec) -> String? {
+    if let name = readCurrentModelName(axApp), !name.isEmpty {
+        return name
+    }
+    let deadline = Date().addingTimeInterval(max(0.0, timeoutSec))
+    while Date() < deadline {
+        usleep(kModelReadRetryIntervalUs)
+        if let name = readCurrentModelName(axApp), !name.isEmpty {
+            return name
+        }
+    }
+    return readCurrentModelName(axApp)
 }
 
 func modelMatches(_ actual: String, target: String) -> Bool {
@@ -2049,7 +2084,7 @@ func selectModelIfNeeded(
     targetModel: String
 ) -> (ok: Bool, currentModel: String, changed: Bool, availableModels: [String], error: String?) {
     let target = targetModel.trimmingCharacters(in: .whitespacesAndNewlines)
-    let startModel = readCurrentModelName(axApp) ?? ""
+    let startModel = readCurrentModelNameWithRetry(axApp) ?? ""
     if target.isEmpty {
         return (true, startModel, false, [], nil)
     }
@@ -2088,6 +2123,22 @@ func selectModelIfNeeded(
     return (true, cur, true, seen, nil)
 }
 
+/// 文件夹菜单是否已填入可点选的目录路径。仅有 performAction / 空 AXValue 视为未就绪。
+func folderMenuLooksPopulated(pathValues: [String]) -> Bool {
+    return pathValues.contains { raw in
+        let v = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if v.isEmpty { return false }
+        return v.hasPrefix("/") || v.hasPrefix("~") || v.contains("/")
+    }
+}
+
+func dismissOpenFolderMenuIfPresent(_ axApp: AXUIElement) {
+    if let w = getMainWindow(axApp),
+       let staleMenu = axFind(w, maxDepth: 15, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) {
+        axCancel(staleMenu)
+    }
+}
+
 func withBackgroundFolderMenu<T>(
     _ axApp: AXUIElement,
     _ handler: (AXUIElement, [AXUIElement]) -> (result: T, keepOpenForOpenPanel: Bool)
@@ -2115,10 +2166,9 @@ func withBackgroundFolderMenu<T>(
         for m in menus {
             var curItems: [AXUIElement] = []
             axFindAll(m, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &curItems)
-            let hasFolderContent = curItems.contains { it in
-                !axString(it, kAXValueAttribute).isEmpty || axString(it, "AXIdentifier") == "performAction"
-            }
-            if hasFolderContent {
+            // 仅有 performAction（如「打开文件夹」）不算就绪：并发建槽时路径项会晚于动作项出现。
+            let pathValues = curItems.map { axString($0, kAXValueAttribute) }
+            if folderMenuLooksPopulated(pathValues: pathValues) {
                 foundMenu = m
                 items = curItems
                 return true
@@ -2365,7 +2415,17 @@ func formatFolderMenuMissingOutcome(
     )
 }
 
-func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMountDir: String?) -> FolderConnectOutcome {
+func folderMenuFailureIsRetryable(_ outcome: FolderConnectOutcome) -> Bool {
+    if outcome.ok { return false }
+    if outcome.mode == "menu_empty" { return true }
+    let err = outcome.error ?? ""
+    return err.contains("未出现已填充的文件夹菜单")
+        || err.contains("未找到 Gemini 主窗口")
+        || err.contains("未在任务模式界面找到「文件夹」按钮")
+        || err.contains("文件夹菜单为空")
+}
+
+func connectFolderViaMenuOnce(_ axApp: AXUIElement, targetDir: String, preferredMountDir: String?) -> FolderConnectOutcome {
     let targetCanonical = canonicalPath(targetDir)
     let prevName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
     let authorizedSet = Set(readAuthorizedConnectedFolders())
@@ -2411,7 +2471,19 @@ func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMoun
     }
 
     guard menuRes.ok, let pick = menuRes.value else {
-        return FolderConnectOutcome(ok: false, mode: "", mountDir: "", foregroundSec: 0, prevAppName: prevName, error: menuRes.error)
+        let err = menuRes.error ?? "点击「文件夹」按钮后未出现已填充的文件夹菜单(AXMenu)"
+        let authorized = Array(authorizedSet)
+        if findBestConnectedRoot(targetCanonical: targetCanonical, roots: authorized) != nil {
+            return FolderConnectOutcome(
+                ok: false,
+                mode: "menu_empty",
+                mountDir: "",
+                foregroundSec: 0,
+                prevAppName: prevName,
+                error: err
+            )
+        }
+        return FolderConnectOutcome(ok: false, mode: "", mountDir: "", foregroundSec: 0, prevAppName: prevName, error: err)
     }
 
     guard let matchedPath = pick.matchedPath else {
@@ -2435,6 +2507,22 @@ func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMoun
 
     let mode = (matchedPath == targetCanonical) ? "exact" : "parent"
     return FolderConnectOutcome(ok: true, mode: mode, mountDir: matchedPath, foregroundSec: 0.0, prevAppName: prevName, error: nil)
+}
+
+func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMountDir: String?) -> FolderConnectOutcome {
+    var last = connectFolderViaMenuOnce(axApp, targetDir: targetDir, preferredMountDir: preferredMountDir)
+    if last.ok || !folderMenuFailureIsRetryable(last) {
+        return last
+    }
+    for attempt in 2...kFolderMenuOpenMaxAttempts {
+        dismissOpenFolderMenuIfPresent(axApp)
+        usleep(kFolderMenuRetryBackoffUs * UInt32(attempt - 1))
+        last = connectFolderViaMenuOnce(axApp, targetDir: targetDir, preferredMountDir: preferredMountDir)
+        if last.ok || !folderMenuFailureIsRetryable(last) {
+            return last
+        }
+    }
+    return last
 }
 
 // MARK: - Background Backup Limit Prompt Dismissal
@@ -2652,6 +2740,27 @@ guard let cmd = args.first else {
         ok: false,
         code: 2,
         error: "用法: gemini-ax-helper <check|dump|window-ready|resolve-mount|plan-desktop-restore|connect-folder|prepare-pool-slot|dispatch|dismiss-backup-prompt|conv-status|continue-conv|stop-conv|rename-conv> [--dir <路径>] [--mount-dir <路径>] [--conv-id <会话ID>] [--title <标题>] [--prompt <内容>] [--wait-sec <秒>]"
+    ))
+}
+
+if cmd == "self-test-folder-menu-ready" {
+    var menuRaw = ""
+    var i = 1
+    while i < args.count {
+        if args[i] == "--menu", i + 1 < args.count {
+            menuRaw = args[i + 1]
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let values = menuRaw.split(separator: ",", omittingEmptySubsequences: false).map { String($0) }
+    let ready = folderMenuLooksPopulated(pathValues: values)
+    emitAndExit(JSONResult(
+        ok: true,
+        code: 0,
+        message: ready ? "folder_menu_populated" : "folder_menu_unready",
+        folder_mode: ready ? "ready" : "menu_empty"
     ))
 }
 
@@ -3596,9 +3705,8 @@ if cmd == "dispatch" {
             ))
         }
         let conn = connectFolderViaMenu(axApp, targetDir: absDir, preferredMountDir: resolvedMount)
-        // 文件夹菜单选完即刻恢复桌面，再在后台写入提示词并发送，把窗口/焦点打断压到最低
-        let r = ensureRestored()
         if !conn.ok {
+            let r = ensureRestored()
             emitAndExit(JSONResult(
                 ok: false,
                 code: 13,
@@ -3608,6 +3716,7 @@ if cmd == "dispatch" {
                 target_dir: absDir,
                 foreground_sec: 0.0,
                 prev_app: snapshot.prevAppName,
+                dispatch_mode: "new_menu",
                 desktop_restored: r.restored,
                 gemini_prev_state: snapshot.geminiPrevState,
                 restore_steps: r.steps,
@@ -3616,6 +3725,38 @@ if cmd == "dispatch" {
         }
         folderMode = conn.mode
         dispatchMode = "new_menu"
+        // 建槽后、恢复桌面前切换/读取模型，避免 new_menu 路径漏报 model_tier。
+        var newMenuModel = readCurrentModelNameWithRetry(axApp) ?? ""
+        var newMenuModelChanged = false
+        if !targetModel.isEmpty {
+            let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
+            newMenuModel = mRes.currentModel
+            newMenuModelChanged = mRes.changed
+            if !mRes.ok {
+                let r = ensureRestored()
+                emitAndExit(JSONResult(
+                    ok: false,
+                    code: 14,
+                    error: mRes.error ?? "切换模型失败",
+                    folder_mode: folderMode,
+                    mount_dir: conn.mountDir,
+                    target_dir: absDir,
+                    foreground_sec: 0.0,
+                    prev_app: snapshot.prevAppName,
+                    dispatch_mode: dispatchMode,
+                    desktop_restored: r.restored,
+                    gemini_prev_state: snapshot.geminiPrevState,
+                    restore_steps: r.steps,
+                    restore_sec: r.elapsedSec,
+                    model_tier: newMenuModel,
+                    model_readable: !newMenuModel.isEmpty,
+                    model_changed: false,
+                    available_models: mRes.availableModels.isEmpty ? nil : mRes.availableModels
+                ))
+            }
+        }
+        // 文件夹菜单选完即刻恢复桌面，再在后台写入提示词并发送，把窗口/焦点打断压到最低
+        let r = ensureRestored()
         let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
         if !sent.ok {
             emitAndExit(JSONResult(
@@ -3632,7 +3773,10 @@ if cmd == "dispatch" {
                 desktop_restored: r.restored,
                 gemini_prev_state: snapshot.geminiPrevState,
                 restore_steps: r.steps,
-                restore_sec: r.elapsedSec
+                restore_sec: r.elapsedSec,
+                model_tier: newMenuModel,
+                model_readable: !newMenuModel.isEmpty,
+                model_changed: newMenuModelChanged
             ))
         }
         var newCid = ""
@@ -3645,6 +3789,9 @@ if cmd == "dispatch" {
             return false
         }
         let title = getMainWindow(axApp).map { axString($0, kAXTitleAttribute) } ?? ""
+        if newMenuModel.isEmpty {
+            newMenuModel = readCurrentModelNameWithRetry(axApp) ?? ""
+        }
         emitAndExit(JSONResult(
             ok: true,
             code: 0,
@@ -3661,7 +3808,10 @@ if cmd == "dispatch" {
             desktop_restored: r.restored,
             gemini_prev_state: snapshot.geminiPrevState,
             restore_steps: r.steps,
-            restore_sec: r.elapsedSec
+            restore_sec: r.elapsedSec,
+            model_tier: newMenuModel,
+            model_readable: !newMenuModel.isEmpty,
+            model_changed: newMenuModelChanged
         ))
     } else {
         // 仅当目标目录的已登记槽位真实忙碌时才标 pool_all_busy=true，避免因无关会话或坏槽位触发上层循环重扫
@@ -3681,7 +3831,7 @@ if cmd == "dispatch" {
         ))
     }
 
-    var finalModel = readCurrentModelName(axApp) ?? ""
+    var finalModel = readCurrentModelNameWithRetry(axApp) ?? ""
     var modelChanged = false
     if !targetModel.isEmpty {
         let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
@@ -4392,7 +4542,7 @@ if cmd == "continue-conv" {
         ))
     }
 
-    var finalModel = readCurrentModelName(axApp) ?? ""
+    var finalModel = readCurrentModelNameWithRetry(axApp) ?? ""
     var modelChanged = false
     if !targetModel.isEmpty {
         let mRes = selectModelIfNeeded(axApp, targetModel: targetModel)
@@ -5078,7 +5228,7 @@ if cmd == "read-model" {
             window_unavailable_reason: failure.reason.rawValue
         ))
     }
-    if let name = readCurrentModelName(axApp) {
+    if let name = readCurrentModelNameWithRetry(axApp) {
         emitAndExit(JSONResult(ok: true, code: 0, message: "读取到模型档位控件", model_tier: name, model_readable: true))
     }
     emitAndExit(JSONResult(ok: true, code: 0, message: "AX 树未暴露模型/思考档位控件，读不到", model_readable: false))
