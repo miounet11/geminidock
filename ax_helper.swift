@@ -3206,8 +3206,8 @@ if cmd == "window-ready" {
             ok: true,
             code: 0,
             message: "Gemini 主窗口已就绪",
-            gemini_running: true,
             window_title: axString(mw, kAXTitleAttribute),
+            gemini_running: true,
             window_ready: true,
             window_hidden: app.isHidden,
             window_minimized: axBool(mw, kAXMinimizedAttribute) ?? false
@@ -3218,15 +3218,15 @@ if cmd == "window-ready" {
             code: 11,
             error: mainWindowUnavailableError("主窗口未就绪", context: failure),
             gemini_running: true,
+            window_ready: false,
+            window_hidden: app.isHidden,
             screen_locked: failure.snapshot.screenLocked,
             display_asleep: failure.snapshot.displayAsleep,
             password_required: failure.snapshot.isPasswordRequiredFailSafe,
             keybag_lock_state: failure.snapshot.keybagLockState.map { Int($0) } ?? -1,
             grace_remaining_sec: failure.snapshot.graceRemainingSec,
             screen_saver_running: failure.snapshot.screenSaverRunning,
-            window_unavailable_reason: failure.reason.rawValue,
-            window_ready: false,
-            window_hidden: app.isHidden
+            window_unavailable_reason: failure.reason.rawValue
         ))
     }
 }

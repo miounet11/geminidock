@@ -1,4 +1,4 @@
-name: macOS CI
+name: CI
 
 on:
   push:
@@ -6,6 +6,17 @@ on:
   pull_request:
 
 jobs:
+  verify-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Linux-runnable unit tests
+        run: |
+          python3 -m py_compile gemini-app-run mcp_server.py run_status.py test_unattended_reliability.py test_gemini_app_run.py test_mcp_server.py test_colab_mcp_bridge.py
+          python3 -m unittest test_colab_mcp_bridge.py test_gemini_app_run.py test_mcp_server.py test_unattended_reliability.py
+
   verify-macos:
     runs-on: macos-latest
     steps:
