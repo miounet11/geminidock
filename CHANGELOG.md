@@ -2,6 +2,11 @@
 
 本项目所有重要变更均记录于此。
 
+## [1.5.4] - 2027-01-01
+
+### 编译修复
+- **Swift 6.4 `JSONResult` 参数顺序**：`window-ready` 两处成员初始化把 `window_title` 放在 `gemini_running` 之后、把 `window_ready` / `window_hidden` 放在锁屏诊断字段之后，导致 `ax_helper.swift` 编译失败、每次调用退出码 15。已按结构体字段声明顺序重排，并新增 Linux 可跑的回归测试，在 macOS CI 不可用时也能拦住同类错误。
+
 ## [1.5.3] - 2026-12-31
 
 ### 生产故障修复

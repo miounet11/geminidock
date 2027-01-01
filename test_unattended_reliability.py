@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -532,6 +533,250 @@ class TestUnattendedReliability(unittest.TestCase):
         )
         self.assertIn("decision=approved", log_line)
         self.assertIn("reason=", log_line)
+
+
+HELPER_SRC = WORK_DIR / "ax_helper.swift"
+
+
+def _strip_swift_comments(src: str) -> str:
+    """去掉 Swift 行注释与块注释，保留字符串内容，便于静态解析调用点。"""
+    out = []
+    i = 0
+    n = len(src)
+    while i < n:
+        if src.startswith('"""', i):
+            j = src.find('"""', i + 3)
+            if j < 0:
+                out.append(src[i:])
+                break
+            out.append(src[i : j + 3])
+            i = j + 3
+            continue
+        if src[i] == "#":
+            hashes = 0
+            while i + hashes < n and src[i + hashes] == "#":
+                hashes += 1
+            if i + hashes < n and src[i + hashes] == '"':
+                end_tok = '"' + ("#" * hashes)
+                j = src.find(end_tok, i + hashes + 1)
+                if j < 0:
+                    out.append(src[i:])
+                    break
+                out.append(src[i : j + len(end_tok)])
+                i = j + len(end_tok)
+                continue
+        if src[i] == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(src[i:j])
+            i = j
+            continue
+        if src.startswith("//", i):
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            chunk = src[i:] if j < 0 else src[i : j + 2]
+            out.append("\n" * chunk.count("\n"))
+            i = n if j < 0 else j + 2
+            continue
+        out.append(src[i])
+        i += 1
+    return "".join(out)
+
+
+def parse_json_result_fields(src: str) -> list:
+    """从 ax_helper.swift 解析 struct JSONResult 的存储字段声明顺序。"""
+    code = _strip_swift_comments(src)
+    match = re.search(r"struct\s+JSONResult\b[^{]*\{", code)
+    if not match:
+        raise AssertionError("ax_helper.swift 缺少 struct JSONResult")
+    start = match.end()
+    depth = 1
+    i = start
+    while i < len(code) and depth:
+        if code[i] == "{":
+            depth += 1
+        elif code[i] == "}":
+            depth -= 1
+        i += 1
+    body = code[start : i - 1]
+    fields = []
+    for line in body.splitlines():
+        field = re.match(r"\s*(?:var|let)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", line)
+        if not field:
+            continue
+        # 跳过计算属性：`var foo: T {`
+        if "{" in line.split(":", 1)[-1]:
+            continue
+        fields.append(field.group(1))
+    if not fields:
+        raise AssertionError("未能从 struct JSONResult 解析到任何字段")
+    return fields
+
+
+def _scan_swift_string_end(src: str, i: int) -> int:
+    n = len(src)
+    if src.startswith('"""', i):
+        j = src.find('"""', i + 3)
+        return n if j < 0 else j + 3
+    if src[i] == "#":
+        hashes = 0
+        while i + hashes < n and src[i + hashes] == "#":
+            hashes += 1
+        if i + hashes < n and src[i + hashes] == '"':
+            end_tok = '"' + ("#" * hashes)
+            j = src.find(end_tok, i + hashes + 1)
+            return n if j < 0 else j + len(end_tok)
+    if src[i] == '"':
+        j = i + 1
+        while j < n:
+            if src[j] == "\\":
+                j += 2
+                continue
+            if src[j] == '"':
+                return j + 1
+            j += 1
+        return n
+    return i
+
+
+def iter_json_result_calls(src: str):
+    """产出 (1-based 行号, 调用参数文本) 。"""
+    code = _strip_swift_comments(src)
+    token = "JSONResult("
+    i = 0
+    n = len(code)
+    while i < n:
+        if code[i] in '"#' or code.startswith('"""', i):
+            nxt = _scan_swift_string_end(code, i)
+            if nxt > i:
+                i = nxt
+                continue
+        if code.startswith(token, i) and not (i > 0 and (code[i - 1].isalnum() or code[i - 1] == "_")):
+            k = i + len(token)
+            depth = 1
+            while k < n and depth:
+                if code[k] in '"#' or code.startswith('"""', k):
+                    nxt = _scan_swift_string_end(code, k)
+                    if nxt > k:
+                        k = nxt
+                        continue
+                if code[k] == "(":
+                    depth += 1
+                elif code[k] == ")":
+                    depth -= 1
+                k += 1
+            inner = code[i + len(token) : k - 1]
+            line = code[:i].count("\n") + 1
+            yield line, inner
+            i = k
+            continue
+        i += 1
+
+
+def split_call_args(inner: str) -> list:
+    args = []
+    buf = []
+    depth_paren = 0
+    depth_brack = 0
+    depth_brace = 0
+    i = 0
+    n = len(inner)
+    while i < n:
+        if inner[i] in '"#' or inner.startswith('"""', i):
+            nxt = _scan_swift_string_end(inner, i)
+            if nxt > i:
+                buf.append(inner[i:nxt])
+                i = nxt
+                continue
+        c = inner[i]
+        if c == "(":
+            depth_paren += 1
+        elif c == ")":
+            depth_paren -= 1
+        elif c == "[":
+            depth_brack += 1
+        elif c == "]":
+            depth_brack -= 1
+        elif c == "{":
+            depth_brace += 1
+        elif c == "}":
+            depth_brace -= 1
+        elif c == "," and depth_paren == 0 and depth_brack == 0 and depth_brace == 0:
+            arg = "".join(buf).strip()
+            if arg:
+                args.append(arg)
+            buf = []
+            i += 1
+            continue
+        buf.append(c)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        args.append(tail)
+    return args
+
+
+def json_result_call_labels(inner: str) -> list:
+    labels = []
+    for arg in split_call_args(inner):
+        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:", arg)
+        if not match:
+            raise AssertionError(f"JSONResult 参数缺少标签: {arg[:80]!r}")
+        labels.append(match.group(1))
+    return labels
+
+
+class TestJSONResultMemberwiseOrder(unittest.TestCase):
+    """Linux 可跑：Swift 6.4 要求 JSONResult 成员初始化参数严格按字段声明顺序。"""
+
+    def test_every_json_result_call_follows_struct_field_order(self):
+        src = HELPER_SRC.read_text(encoding="utf-8")
+        fields = parse_json_result_fields(src)
+        order = {name: idx for idx, name in enumerate(fields)}
+        self.assertIn("window_title", order)
+        self.assertIn("gemini_running", order)
+        self.assertLess(order["window_title"], order["gemini_running"])
+        self.assertIn("window_ready", order)
+        self.assertIn("screen_locked", order)
+        self.assertLess(order["window_ready"], order["screen_locked"])
+
+        calls = list(iter_json_result_calls(src))
+        self.assertGreaterEqual(len(calls), 1, "ax_helper.swift 中未找到 JSONResult(...) 调用")
+
+        problems = []
+        for line, inner in calls:
+            try:
+                labels = json_result_call_labels(inner)
+            except AssertionError as exc:
+                problems.append(f"L{line}: {exc}")
+                continue
+            unknown = [lb for lb in labels if lb not in order]
+            if unknown:
+                problems.append(f"L{line}: 未知参数标签 {unknown}")
+                continue
+            if len(labels) != len(set(labels)):
+                problems.append(f"L{line}: 重复参数标签 {labels}")
+                continue
+            last = -1
+            for lb in labels:
+                idx = order[lb]
+                if idx <= last:
+                    problems.append(
+                        f"L{line}: 参数 '{lb}' 必须位于声明顺序中更靠后的字段之后；实际顺序 {labels}"
+                    )
+                    break
+                last = idx
+        self.assertEqual(problems, [], "JSONResult(...) 参数顺序不符合 struct 字段声明顺序:\n" + "\n".join(problems))
 
 
 if __name__ == "__main__":
